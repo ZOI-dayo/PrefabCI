@@ -1,0 +1,256 @@
+---
+- name: Configure PrefabCI VM
+  hosts: unity_ci
+  gather_facts: true
+
+  tasks:
+    - name: Install required system packages
+      become: true
+      ansible.builtin.apt:
+        name:
+          - docker.io
+          - nginx
+          - libnginx-mod-http-brotli-static
+          - libnginx-mod-http-brotli-filter
+          - golang-go
+          - brotli
+          - curl
+          - git
+          - git-lfs
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Ensure CI directories exist
+      become: true
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: directory
+        owner: "{{ item.owner }}"
+        group: "{{ item.group }}"
+        mode: "{{ item.mode }}"
+      loop:
+        - { path: "{{ deploy_root }}", owner: "{{ ci_user }}", group: "{{ ci_group }}", mode: "0755" }
+        - { path: "{{ deploy_root }}/repos", owner: "{{ ci_user }}", group: "{{ ci_group }}", mode: "0755" }
+        - { path: "{{ cache_root }}", owner: "{{ ci_user }}", group: "{{ ci_group }}", mode: "2775" }
+        - { path: "{{ unity_versions_dir }}", owner: "{{ ci_user }}", group: "{{ ci_group }}", mode: "2775" }
+        - { path: "{{ log_root }}", owner: "{{ ci_user }}", group: "{{ ci_group }}", mode: "2775" }
+        - { path: "{{ ctl_src_dir }}", owner: "{{ ci_user }}", group: "{{ ci_group }}", mode: "0755" }
+        - { path: "{{ unity_base_dir }}", owner: "{{ ci_user }}", group: "{{ ci_group }}", mode: "0755" }
+        - { path: "/etc/gitea-runner", owner: "root", group: "root", mode: "0755" }
+
+    - name: Ensure deploy_root/index.html is owned by ci_user
+      become: true
+      ansible.builtin.file:
+        path: "{{ deploy_root }}/index.html"
+        owner: "{{ ci_user }}"
+        group: "{{ ci_group }}"
+        mode: "0644"
+        state: touch
+        modification_time: preserve
+        access_time: preserve
+
+    - name: Check if unity-ci-ctl binary exists
+      ansible.builtin.stat:
+        path: "{{ ctl_bin_path }}"
+      register: ctl_bin_stat
+
+    - name: Clean stale dist assets on target
+      ansible.builtin.file:
+        path: "{{ ctl_src_dir }}/dist"
+        state: absent
+
+    - name: Sync unity-ci-ctl Go source files
+      ansible.builtin.copy:
+        src: "files/unity-ci-ctl/"
+        dest: "{{ ctl_src_dir }}/"
+        mode: "0644"
+      register: ctl_src_sync
+
+    - name: Build unity-ci-ctl static binary when sources changed or binary missing
+      ansible.builtin.command:
+        cmd: "go build -ldflags='-s -w' -o {{ ctl_src_dir }}/.unity-ci-ctl.tmp ."
+        chdir: "{{ ctl_src_dir }}"
+      environment:
+        CGO_ENABLED: "0"
+      when: ctl_src_sync.changed or not ctl_bin_stat.stat.exists
+
+    - name: Install unity-ci-ctl binary
+      become: true
+      ansible.builtin.copy:
+        src: "{{ ctl_src_dir }}/.unity-ci-ctl.tmp"
+        dest: "{{ ctl_bin_path }}"
+        remote_src: true
+        owner: "root"
+        group: "root"
+        mode: "0755"
+      when: ctl_src_sync.changed or not ctl_bin_stat.stat.exists
+      notify: Restart unity-ci-status
+
+    - name: Remove temporary Go build binary
+      ansible.builtin.file:
+        path: "{{ ctl_src_dir }}/.unity-ci-ctl.tmp"
+        state: absent
+
+    - name: Deploy unity-ci-status systemd unit
+      become: true
+      ansible.builtin.template:
+        src: "templates/unity-ci-status.service.j2"
+        dest: "/etc/systemd/system/unity-ci-status.service"
+        owner: "root"
+        group: "root"
+        mode: "0644"
+      notify:
+        - Reload systemd
+        - Restart unity-ci-status
+
+    - name: Ensure unity-ci-status is enabled and running
+      become: true
+      ansible.builtin.systemd:
+        name: unity-ci-status.service
+        daemon_reload: true
+        enabled: true
+        state: started
+
+    - name: Check if gitea-runner.service exists
+      ansible.builtin.stat:
+        path: "/etc/systemd/system/gitea-runner.service"
+      register: gitea_runner_unit
+      when: ci_provider == "gitea"
+
+    - name: Deploy gitea-runner config.yaml
+      become: true
+      ansible.builtin.template:
+        src: "templates/gitea-runner-config.yaml.j2"
+        dest: "{{ runner_config_path }}"
+        owner: "root"
+        group: "{{ ci_group }}"
+        mode: "0640"
+      when: ci_provider == "gitea"
+      notify: Restart gitea-runner
+
+    - name: Ensure gitea-runner is enabled and running
+      become: true
+      ansible.builtin.systemd:
+        name: gitea-runner.service
+        enabled: true
+        state: started
+      when: ci_provider == "gitea" and gitea_runner_unit.stat.exists
+
+    - name: Ensure GitHub actions-runner directory exists
+      become: true
+      ansible.builtin.file:
+        path: "/opt/actions-runner"
+        state: directory
+        owner: "{{ ci_user }}"
+        group: "{{ ci_group }}"
+        mode: "0755"
+      when: ci_provider == "github"
+
+    - name: Deploy GitHub actions-runner .env
+      become: true
+      ansible.builtin.template:
+        src: "templates/github-runner.env.j2"
+        dest: "/opt/actions-runner/.env"
+        owner: "{{ ci_user }}"
+        group: "{{ ci_group }}"
+        mode: "0640"
+      when: ci_provider == "github"
+
+    - name: Deploy Nginx unity-builds site config
+      become: true
+      ansible.builtin.template:
+        src: "templates/unity-builds.nginx.conf.j2"
+        dest: "/etc/nginx/sites-available/unity-builds"
+        owner: "root"
+        group: "root"
+        mode: "0644"
+      notify: Reload nginx
+
+    - name: Enable Nginx unity-builds site
+      become: true
+      ansible.builtin.file:
+        src: "/etc/nginx/sites-available/unity-builds"
+        dest: "/etc/nginx/sites-enabled/unity-builds"
+        state: link
+      notify: Reload nginx
+
+    - name: Disable Nginx default site
+      become: true
+      ansible.builtin.file:
+        path: "/etc/nginx/sites-enabled/default"
+        state: absent
+      notify: Reload nginx
+
+    - name: Ensure Nginx is enabled and running
+      become: true
+      ansible.builtin.systemd:
+        name: nginx.service
+        enabled: true
+        state: started
+
+    - name: Deploy Unity runner-base Dockerfile
+      ansible.builtin.template:
+        src: "templates/unity-runner-base.Dockerfile.j2"
+        dest: "{{ unity_base_dir }}/Dockerfile"
+        mode: "0644"
+      register: runner_base_df
+
+    - name: Check if runner-base Docker image exists
+      become: true
+      ansible.builtin.command:
+        cmd: "docker image inspect {{ unity_runner_image }}"
+      register: runner_base_img
+      failed_when: false
+      changed_when: false
+
+    - name: Build Unity runner-base Docker image
+      become: true
+      ansible.builtin.command:
+        cmd: "docker build -t {{ unity_runner_image }} {{ unity_base_dir }}"
+      when: runner_base_df.changed or runner_base_img.rc != 0
+
+    - name: Check if cloudflared.service exists
+      ansible.builtin.stat:
+        path: "/etc/systemd/system/cloudflared.service"
+      register: cloudflared_unit
+
+    - name: Ensure cloudflared is enabled and running
+      become: true
+      ansible.builtin.systemd:
+        name: cloudflared.service
+        enabled: true
+        state: started
+      when: cloudflared_unit.stat.exists
+
+  handlers:
+    - name: Reload systemd
+      become: true
+      ansible.builtin.systemd:
+        daemon_reload: true
+
+    - name: Restart unity-ci-status
+      become: true
+      ansible.builtin.systemd:
+        name: unity-ci-status.service
+        state: restarted
+
+    - name: Restart gitea-runner
+      become: true
+      ansible.builtin.systemd:
+        name: gitea-runner.service
+        state: restarted
+      when: gitea_runner_unit.stat.exists | default(false)
+
+    - name: Reload nginx
+      become: true
+      ansible.builtin.command:
+        cmd: "nginx -t"
+      changed_when: true
+      notify: Apply nginx reload
+
+    - name: Apply nginx reload
+      become: true
+      ansible.builtin.systemd:
+        name: nginx.service
+        state: reloaded

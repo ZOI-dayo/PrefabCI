@@ -1,0 +1,17 @@
+# Managed by Ansible (PrefabCI)
+FROM unityci/base:ubuntu-4
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    LANG=en_US.UTF-8 \
+    LANGUAGE=en_US:en \
+    LC_ALL=en_US.UTF-8
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      ca-certificates curl xz-utils unzip zip p7zip-full cpio git git-lfs locales ffmpeg brotli \
+ && sed -i -e 's/# en_US.UTF-8 UTF-8/en_US.UTF-8 UTF-8/' /etc/locale.gen \
+ && locale-gen \
+ && git lfs install --system \
+ && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /root

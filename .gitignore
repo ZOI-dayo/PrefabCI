@@ -1,0 +1,32 @@
+# Environment-specific Ansible configuration (copy from *.example)
+inventory.ini
+group_vars/unity_ci.yml
+*.retry
+
+# Secrets, tokens, and Unity licenses
+*.alf
+*.ulf
+*.xml
+*.pat
+*.key
+*.pem
+*.token
+*vault_pass*
+.env
+.env.*
+secrets/
+
+# Frontend dependencies & Vite cache
+web/node_modules/
+web/.vite/
+
+# Compiled Go binaries
+files/unity-ci-ctl/unity-ci-ctl
+*.exe
+*.out
+
+# OS / Editor artifacts
+.DS_Store
+Thumbs.db
+*.swp
+*~

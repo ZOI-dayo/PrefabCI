@@ -1,0 +1,36 @@
+name: Unity Build (Gitea)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build:
+    runs-on: unity
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: false
+      - run: unity-ci-ctl lfs-pull
+      - run: unity-ci-ctl install-license
+        env:
+          UNITY_LICENSE_XML: ${{ secrets.UNITY_LICENSE_XML }}
+      - run: unity-ci-ctl build-webgl
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+      - if: github.event_name == 'pull_request'
+        run: |
+          export PREVIEW_URL="${PORTAL_URL}/repos/${GITHUB_REPOSITORY}/pr-${PR_NUMBER}/"
+          unity-ci-ctl pr-comment
+        env:
+          CI_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          COMMIT_SHA: ${{ github.sha }}
+      - if: github.event_name == 'push'
+        run: unity-ci-ctl build-desktop win64 Win64 "{APP}.exe" Windows
+      - if: github.event_name == 'push'
+        run: unity-ci-ctl build-desktop macos OSX "{APP}.app" macOS
+      - if: github.event_name == 'push'
+        run: unity-ci-ctl build-desktop linux64 Linux64 "{APP}.x86_64" Linux

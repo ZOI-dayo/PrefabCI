@@ -1,0 +1,44 @@
+# Managed by Ansible (PrefabCI)
+log:
+  level: info
+
+runner:
+  file: {{ runner_file_path }}
+  capacity: {{ runner_capacity }}
+  timeout: 6h
+  shutdown_timeout: 5m
+
+  envs:
+    GIT_TERMINAL_PROMPT: "0"
+    CI_PROVIDER: "{{ ci_provider }}"
+    CI_API_URL: "{{ ci_api_url }}"
+    DEPLOY_ROOT: "{{ deploy_root }}"
+    CACHE_ROOT: "{{ cache_root }}"
+    LOG_ROOT: "{{ log_root }}"
+    UNITY_VERSIONS_DIR: "{{ unity_versions_dir }}"
+    UNITY_MAX_VERSIONS: "{{ unity_max_versions }}"
+    PORTAL_URL: "https://{{ ci_domain }}"
+
+  labels:
+    - "ubuntu-latest:docker://docker.gitea.com/runner-images:ubuntu-latest"
+    - "unity:docker://{{ unity_runner_image }}"
+
+cache:
+  enabled: true
+  dir: {{ runner_cache_dir }}
+
+container:
+  options: --shm-size={{ runner_shm_size }}
+  volumes:
+    - {{ deploy_root }}:{{ deploy_root }}
+    - {{ cache_root }}:{{ cache_root }}
+    - {{ ctl_bin_path }}:{{ ctl_bin_path }}:ro
+  valid_volumes:
+    - {{ deploy_root }}
+    - {{ deploy_root }}/**
+    - {{ cache_root }}
+    - {{ cache_root }}/**
+  require_docker: true
+
+host:
+  workdir_parent: {{ runner_workdir_parent }}

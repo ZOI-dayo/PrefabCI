@@ -1,0 +1,26 @@
+ci_domain: "ci.example.com"
+ci_provider: "gitea"                   # "gitea" or "github"
+ci_api_url: "https://git.example.com/api/v1" # Gitea: https://<host>/api/v1 | GitHub: https://api.github.com
+ci_pat_file: "/home/ciadmin/.ci-pat"
+
+ci_status_port: 8787
+ci_user: "ciadmin"
+ci_group: "ciadmin"
+
+unity_runner_image: "unity-ci/runner-base:latest"
+unity_versions_dir: "{{ cache_root }}/versions"
+unity_max_versions: 3
+
+deploy_root: "/var/www/unity-builds"
+cache_root: "/var/cache/unity-ci"
+log_root: "/var/cache/unity-ci/logs"
+ctl_src_dir: "/opt/unity-ci-ctl"
+ctl_bin_path: "/usr/local/bin/unity-ci-ctl"
+unity_base_dir: "/opt/unity-runner-base"
+
+runner_capacity: 1
+runner_shm_size: "2g"
+runner_config_path: "/etc/gitea-runner/config.yaml"
+runner_file_path: "/var/lib/gitea-runner/.runner"
+runner_cache_dir: "/var/cache/gitea-runner-cache"
+runner_workdir_parent: "/var/lib/gitea-runner/workspaces"
