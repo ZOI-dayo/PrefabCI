@@ -162,4 +162,11 @@ func TestNewIntegrityHasher(t *testing.T) {
 	if err := verify(h.Sum(nil)); err != nil {
 		t.Errorf("empty sha256 mismatch: %v", err)
 	}
+	hm, verifym, err := newIntegrityHasher("md5-1B2M2Y8AsgTpgAmY7PhCfg==")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := verifym(hm.Sum(nil)); err != nil {
+		t.Errorf("empty md5 mismatch: %v", err)
+	}
 }

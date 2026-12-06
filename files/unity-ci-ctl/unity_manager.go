@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"crypto/md5"
 	"crypto/sha1"
 	"crypto/sha256"
 	"crypto/sha512"
@@ -271,6 +272,8 @@ func newIntegrityHasher(integrity string) (hash.Hash, func([]byte) error, error)
 		return sha512.New(), checkB64("sha512", strings.TrimPrefix(integrity, "sha512-")), nil
 	case strings.HasPrefix(integrity, "sha1-"):
 		return sha1.New(), checkB64("sha1", strings.TrimPrefix(integrity, "sha1-")), nil
+	case strings.HasPrefix(integrity, "md5-"):
+		return md5.New(), checkB64("md5", strings.TrimPrefix(integrity, "md5-")), nil
 	case len(integrity) == 64:
 		return sha256.New(), func(sum []byte) error {
 			gotHex := hex.EncodeToString(sum)
