@@ -22,6 +22,7 @@
   let scrollEl = $state(null);
   let searchDraft = $state('');
   let debounceTimer = null;
+  let ignoreNextScroll = false;
 
   $effect(() => {
     searchDraft = searchQuery;
@@ -51,13 +52,25 @@
   $effect(() => {
     messages;
     if (scrollEl && autoScroll && levelFilter === 'all' && !searchQuery) {
+      ignoreNextScroll = true;
       scrollEl.scrollTop = scrollEl.scrollHeight;
+      requestAnimationFrame(() => {
+        ignoreNextScroll = false;
+      });
     }
   });
+
+  function handleScroll() {
+    if (ignoreNextScroll || !scrollEl || !autoScroll) return;
+    const distanceFromBottom = scrollEl.scrollHeight - scrollEl.scrollTop - scrollEl.clientHeight;
+    if (distanceFromBottom > 32) {
+      onToggleAutoScroll?.();
+    }
+  }
 </script>
 
 <div class="log-panel">
-  <div class="tabs">
+  <div class="tabs" role="tablist" aria-label="Build platforms">
     {#if !logs.length}
       <span class="muted" style="padding: 8px 4px;">No logs available.</span>
     {:else}
@@ -66,6 +79,8 @@
         <button
           class="tab"
           class:active={plat === activePlatform}
+          role="tab"
+          aria-selected={plat === activePlatform}
           type="button"
           onclick={() => onSelectPlatform?.(plat)}
         >
@@ -84,6 +99,7 @@
     <div class="btn-group">
       <input
         type="search"
+        aria-label="Search logs"
         placeholder="Search logs..."
         value={searchDraft}
         oninput={handleSearchInput}
@@ -112,7 +128,7 @@
     </div>
   </div>
 
-  <div class="log-table-wrap" bind:this={scrollEl}>
+  <div class="log-table-wrap" bind:this={scrollEl} onscroll={handleScroll}>
     <table class="log-table">
       <thead>
         <tr>

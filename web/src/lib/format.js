@@ -6,18 +6,20 @@ export const PLAT_LABELS = {
   macos: 'macOS',
 };
 
+const dtFormatter = new Intl.DateTimeFormat('ja-JP', {
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+  hour12: false,
+});
+
 export function fmtTime(iso) {
   if (!iso) return '-';
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return iso;
-  return d.toLocaleString('ja-JP', {
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    second: '2-digit',
-    hour12: false,
-  });
+  return dtFormatter.format(d);
 }
 
 export function fmtDur(startIso, endIso, isRunning, nowMs = Date.now()) {
