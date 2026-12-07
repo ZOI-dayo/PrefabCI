@@ -1,9 +1,19 @@
 ---
 - name: Configure PrefabCI VM
   hosts: unity_ci
-  gather_facts: true
+  gather_facts: false
 
   tasks:
+    - name: Validate required PrefabCI variables
+      ansible.builtin.assert:
+        that:
+          - ci_provider in ['gitea', 'github']
+          - ci_domain | length > 0
+          - ci_api_url | length > 0
+          - ci_pat_file | length > 0
+          - (unity_max_versions | int) >= 1
+        fail_msg: "Invalid group_vars/unity_ci.yml configuration"
+
     - name: Install required system packages
       become: true
       ansible.builtin.apt:
@@ -17,6 +27,7 @@
           - curl
           - git
           - git-lfs
+          - rsync
         state: present
         update_cache: true
         cache_valid_time: 3600
@@ -55,21 +66,24 @@
         path: "{{ ctl_bin_path }}"
       register: ctl_bin_stat
 
-    - name: Clean stale dist assets on target
-      ansible.builtin.file:
-        path: "{{ ctl_src_dir }}/dist"
-        state: absent
-
     - name: Sync unity-ci-ctl Go source files
-      ansible.builtin.copy:
+      ansible.posix.synchronize:
         src: "files/unity-ci-ctl/"
         dest: "{{ ctl_src_dir }}/"
-        mode: "0644"
+        archive: false
+        recursive: true
+        links: true
+        times: false
+        perms: false
+        owner: false
+        group: false
+        delete: true
+        checksum: true
       register: ctl_src_sync
 
     - name: Build unity-ci-ctl static binary when sources changed or binary missing
       ansible.builtin.command:
-        cmd: "go build -ldflags='-s -w' -o {{ ctl_src_dir }}/.unity-ci-ctl.tmp ."
+        cmd: "go build -trimpath -ldflags='-s -w' -o {{ ctl_src_dir }}/.unity-ci-ctl.tmp ."
         chdir: "{{ ctl_src_dir }}"
       environment:
         CGO_ENABLED: "0"
@@ -208,6 +222,8 @@
       become: true
       ansible.builtin.command:
         cmd: "docker build -t {{ unity_runner_image }} {{ unity_base_dir }}"
+      environment:
+        DOCKER_BUILDKIT: "1"
       when: runner_base_df.changed or runner_base_img.rc != 0
 
     - name: Check if cloudflared.service exists

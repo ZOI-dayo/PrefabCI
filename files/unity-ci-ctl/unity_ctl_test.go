@@ -50,6 +50,8 @@ func TestSanitizeBranchSlug(t *testing.T) {
 
 func TestFindLogFileTraversal(t *testing.T) {
 	tmp := t.TempDir()
+	origLogDir := srvCfg.LogDir
+	t.Cleanup(func() { srvCfg.LogDir = origLogDir })
 	srvCfg.LogDir = tmp
 	dir := filepath.Join(tmp, "owner", "repo", "run-1")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -115,6 +117,8 @@ func TestPruneUnityVersions(t *testing.T) {
 
 func TestGetLogsPayloadIncremental(t *testing.T) {
 	tmp := t.TempDir()
+	origLogDir := srvCfg.LogDir
+	t.Cleanup(func() { srvCfg.LogDir = origLogDir })
 	srvCfg.LogDir = tmp
 	dir := filepath.Join(tmp, "owner", "repo", "run-1")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -168,5 +172,125 @@ func TestNewIntegrityHasher(t *testing.T) {
 	}
 	if err := verifym(hm.Sum(nil)); err != nil {
 		t.Errorf("empty md5 mismatch: %v", err)
+	}
+}
+
+func TestSanitizeFileName(t *testing.T) {
+	for _, ok := range []string{"MyGame.exe", "Antonym.app", "game-1_2"} {
+		if _, err := sanitizeFileName(ok, "out_name"); err != nil {
+			t.Errorf("sanitizeFileName(%q) unexpected err: %v", ok, err)
+		}
+	}
+	for _, bad := range []string{"", "../evil", "dir/file", "a\\b", ".hidden", "name;rm"} {
+		if _, err := sanitizeFileName(bad, "out_name"); err == nil {
+			t.Errorf("sanitizeFileName(%q) expected error", bad)
+		}
+	}
+}
+
+func TestParseNextLinkSameOrigin(t *testing.T) {
+	base := "https://api.github.com"
+	same := `<https://api.github.com/repos/a/b/issues/1/comments?page=2>; rel="next"`
+	if got := parseNextLink(same, base); got != "https://api.github.com/repos/a/b/issues/1/comments?page=2" {
+		t.Errorf("parseNextLink same origin got %q", got)
+	}
+	crossHost := `<https://evil.example.com/steal>; rel="next"`
+	if got := parseNextLink(crossHost, base); got != "" {
+		t.Errorf("parseNextLink cross host got %q, want empty", got)
+	}
+	downgrade := `<http://api.github.com/repos/a/b>; rel="next"`
+	if got := parseNextLink(downgrade, base); got != "" {
+		t.Errorf("parseNextLink scheme downgrade got %q, want empty", got)
+	}
+}
+
+func TestValidateUnityDownloadURL(t *testing.T) {
+	if err := validateUnityDownloadURL("https://download.unity3d.com/download_unity/abc/LinuxEditor.tar.xz"); err != nil {
+		t.Errorf("expected valid unity CDN URL, got %v", err)
+	}
+	for _, bad := range []string{
+		"http://download.unity3d.com/foo.tar.xz",
+		"https://evil.example.com/Unity.tar.xz",
+		"file:///etc/passwd",
+	} {
+		if err := validateUnityDownloadURL(bad); err == nil {
+			t.Errorf("validateUnityDownloadURL(%q) expected error", bad)
+		}
+	}
+}
+
+func TestCountLogIssuesIncremental(t *testing.T) {
+	tmp := t.TempDir()
+	lp := filepath.Join(tmp, "build.log")
+	if err := os.WriteFile(lp, []byte("[00:00:01] info line\n[00:00:02] Assets/A.cs(1,1): error CS0001: boom\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	e, w, _ := countLogIssues(lp)
+	if e != 1 || w != 0 {
+		t.Fatalf("initial count = (%d, %d), want (1, 0)", e, w)
+	}
+
+	// Append a warning without trailing newline yet, then complete it.
+	f, err := os.OpenFile(lp, os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.WriteString("[00:00:03] Assets/B.cs(2,1): warning CS0168: unused")
+	_ = f.Close()
+	_, _, _ = countLogIssues(lp)
+
+	f, err = os.OpenFile(lp, os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.WriteString(" var\n")
+	_ = f.Close()
+	e, w, _ = countLogIssues(lp)
+	if e != 1 || w != 1 {
+		t.Fatalf("after append = (%d, %d), want (1, 1)", e, w)
+	}
+
+	// Truncate and rewrite with 0 issues.
+	if err := os.WriteFile(lp, []byte("[00:00:04] clean\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	e, w, _ = countLogIssues(lp)
+	if e != 0 || w != 0 {
+		t.Fatalf("after truncate = (%d, %d), want (0, 0)", e, w)
+	}
+}
+
+func TestGetLogsPayloadRingBufferFilter(t *testing.T) {
+	tmp := t.TempDir()
+	origLogDir := srvCfg.LogDir
+	t.Cleanup(func() { srvCfg.LogDir = origLogDir })
+	srvCfg.LogDir = tmp
+
+	dir := filepath.Join(tmp, "owner", "repo", "run-1")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	lp := filepath.Join(dir, "webgl.log")
+	var content string
+	for i := 0; i < 600; i++ {
+		content += "[00:00:01] [Error] failure\n"
+	}
+	if err := os.WriteFile(lp, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	pl := getLogsPayload("owner/repo", "1", "webgl", "error", "", 0)
+	if pl == nil {
+		t.Fatal("expected payload")
+	}
+	if got := pl["total_matches"].(int); got != 600 {
+		t.Errorf("total_matches = %d, want 600", got)
+	}
+	if trunc := pl["truncated"].(bool); !trunc {
+		t.Errorf("expected truncated=true")
+	}
+	msgs := pl["messages"].([]logMessage)
+	if len(msgs) != 500 || msgs[0].ID != 100 || msgs[499].ID != 599 {
+		t.Errorf("unexpected ring slice: len=%d firstID=%d lastID=%d", len(msgs), msgs[0].ID, msgs[len(msgs)-1].ID)
 	}
 }

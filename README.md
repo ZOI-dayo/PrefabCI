@@ -13,6 +13,8 @@ PR作成時・main更新時に自動で WebGL/Windows/macOS/Linux 向けのビ�
   - 並列でのビルドをサポートする場合、より多くのリソースが必要です
 - SSHで接続できる必要があります
 - Ubuntu 26.04 での動作を確認しています
+- コントロールホスト要件: `ansible`（`ansible.posix` コレクション含む）、`node` 22+、`pnpm` 10+
+- ビルド対象 VM 要件: `golang-go` 1.22+（Playbook により自動導入）
 
 ### 2. Ansible 変数の設定
 
@@ -128,7 +130,18 @@ docker run --rm -it unityci/editor:ubuntu-<任意の version>-base-3 bash -c '
 
 1. レポジトリの Secret に `UNITY_LICENSE_XML` が登録されていることを確認します。
 2. `examples/workflows/`（`gitea-build.yml` または `github-build.yml`）を参考に、対象レポジトリの `.gitea/workflows/` または `.github/workflows/` へ配置します。
+   - 出力ファイル名を変えたい場合はワークフロー環境変数 `APP_NAME` を指定できます（未指定時はリポジトリ名）。
+   - `pull_request` の `types: [closed]` で `unity-ci-ctl cleanup-pr` を実行すると、マージ/クローズ済み PR の WebGL プレビューを自動削除できます。
 3. Push または PR を作成すると、ビルド実行後にポータルへ自動的に表示されます。
+
+### 7. 運用・トラブルシューティングメモ
+
+- **サービスログの確認**:
+  - ポータル API / WebSocket サーバー: `sudo journalctl -u unity-ci-status -f`
+  - Gitea Runner: `sudo journalctl -u gitea-runner -f`
+  - Nginx エラーログ: `sudo tail -f /var/log/nginx/error.log`
+- **Cloudflare Tunnel（`cloudflared`）併用時**:
+  - `cloudflared.service` が導入済みの場合、Playbook 実行時に自動有効化されます。ポータル前面の認証（Cloudflare Access 等）は Tunnel / プロキシ側で設定してください。
 
 ---
 

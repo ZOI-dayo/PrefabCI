@@ -19,18 +19,20 @@
 
   let overview = $state({ repos: [], active_builds: [] });
   let repoData = $state(null);
+  let wsError = $state('');
 
   let currentPlatform = $state('');
   let levelFilter = $state('all');
   let searchQuery = $state('');
   let autoScroll = $state(true);
-  let logMessages = $state([]);
+  let logMessages = $state.raw([]);
   let logMetaText = $state('-');
   let logMatchInfo = $state('');
 
   let ws = null;
   let wsReady = false;
   let reconnectTimer = null;
+  let reconnectDelay = 2000;
   let clockTimer = null;
 
   let detailRun = $derived(
@@ -88,6 +90,8 @@
     ws = new WebSocket(`${proto}//${location.host}/api/ws`);
     ws.onopen = () => {
       wsReady = true;
+      reconnectDelay = 2000;
+      wsError = '';
       wsStatus = 'ws connected';
       sendSubscribe();
     };
@@ -95,10 +99,14 @@
       try {
         const msg = JSON.parse(ev.data);
         wsStatus = 'ws live · ' + new Date().toLocaleTimeString('ja-JP', { hour12: false });
-        if (msg.type === 'overview' && route.view === 'overview') {
+        if (msg.type === 'error') {
+          wsError = msg.error || 'Unknown error';
+        } else if (msg.type === 'overview' && route.view === 'overview') {
+          wsError = '';
           overview = msg.data;
         } else if (msg.type === 'status' && route.view !== 'overview') {
           if (msg.data?.repo !== route.repo) return;
+          wsError = '';
           repoData = msg.data;
           if (route.view === 'detail') {
             const run = (msg.data.runs || []).find((r) => String(r.run_number) === String(route.run));
@@ -134,8 +142,9 @@
     };
     ws.onclose = () => {
       wsReady = false;
-      wsStatus = 'ws reconnecting...';
-      reconnectTimer = setTimeout(connectWS, 2000);
+      wsStatus = `ws reconnecting (${Math.round(reconnectDelay / 1000)}s)...`;
+      reconnectTimer = setTimeout(connectWS, reconnectDelay);
+      reconnectDelay = Math.min(reconnectDelay * 2, 30000);
     };
     ws.onerror = () => {
       try { ws.close(); } catch (_) {}
@@ -148,6 +157,7 @@
     if (route.repo !== prevRepo || route.view === 'overview') {
       repoData = null;
     }
+    wsError = '';
     currentPlatform = '';
     levelFilter = 'all';
     searchQuery = '';
@@ -155,6 +165,13 @@
     logMetaText = '-';
     logMatchInfo = '';
     sendSubscribe();
+  }
+
+  function rowKeyNav(e, hash) {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      location.hash = hash;
+    }
   }
 
   onMount(() => {
@@ -251,7 +268,12 @@
             {:else}
               {#each overview.repos as r}
                 {@const lat = r.latest}
-                <tr class="clickable" onclick={() => (location.hash = `#/repo/${r.repo}`)}>
+                <tr
+                  class="clickable"
+                  tabindex="0"
+                  onclick={() => (location.hash = `#/repo/${r.repo}`)}
+                  onkeydown={(e) => rowKeyNav(e, `#/repo/${r.repo}`)}
+                >
                   <td><strong>{r.repo}</strong></td>
                   <td>
                     {#if lat}
@@ -404,7 +426,12 @@
               <tr><td colspan="6" class="muted">No runs found.</td></tr>
             {:else}
               {#each repoData.runs as r}
-                <tr class="clickable" onclick={() => (location.hash = `#/repo/${route.repo}/run/${r.run_number}`)}>
+                <tr
+                  class="clickable"
+                  tabindex="0"
+                  onclick={() => (location.hash = `#/repo/${route.repo}/run/${r.run_number}`)}
+                  onkeydown={(e) => rowKeyNav(e, `#/repo/${route.repo}/run/${r.run_number}`)}
+                >
                   <td class="mono">#{r.run_number}</td>
                   <td>
                     <span class="badge badge-zinc"><span class="dot dot-{r.status}"></span>{r.status}</span>
@@ -474,6 +501,10 @@
             <div><div class="kv-label">Updated</div><div class="kv-val mono">{fmtTime(detailRun.updated_at)}</div></div>
             <div><div class="kv-label">Duration</div><div class="kv-val mono">{fmtDur(detailRun.started_at, detailRun.updated_at, detailRun.status === 'running', nowMs)}</div></div>
           </div>
+        {:else if wsError}
+          <span class="muted">{wsError}</span>
+        {:else if repoData}
+          <span class="muted">Run #{route.run} not found in recent runs.</span>
         {:else}
           <span class="muted">Loading Run #{route.run}...</span>
         {/if}
@@ -499,10 +530,19 @@
                 {@const isAct = detailRun.status === 'running' && repoData?.active?.platform === plat}
                 <tr
                   class="clickable"
+                  tabindex="0"
                   onclick={() => {
                     currentPlatform = plat;
                     logMessages = [];
                     sendSubscribe();
+                  }}
+                  onkeydown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      currentPlatform = plat;
+                      logMessages = [];
+                      sendSubscribe();
+                    }
                   }}
                 >
                   <td><strong>{PLAT_LABELS[plat] || plat}</strong></td>
