@@ -64,7 +64,13 @@ type issueCacheEntry struct {
 
 type apiCacheEntry struct {
 	ts   time.Time
+	etag string
 	data []byte
+}
+
+type statusCacheEntry struct {
+	ts   time.Time
+	data map[string]any
 }
 
 var (
@@ -74,6 +80,10 @@ var (
 	apiMu     sync.Mutex
 	apiCache  = map[string]apiCacheEntry{}
 	apiFlight singleflight.Group
+
+	statusMu     sync.Mutex
+	statusCache  = map[string]statusCacheEntry{}
+	statusFlight singleflight.Group
 
 	progMu      sync.Mutex
 	maxProgress = map[string]int{}
@@ -93,10 +103,22 @@ type serveConfig struct {
 var srvCfg serveConfig
 
 func apiGet(path string) ([]byte, error) {
+	return apiGetWithTTL(path, 2*time.Second)
+}
+
+func apiGetWithTTL(path string, ttl time.Duration) ([]byte, error) {
 	apiMu.Lock()
-	if c, ok := apiCache[path]; ok && time.Since(c.ts) < 2*time.Second {
+	cached, hasCached := apiCache[path]
+	if hasCached && time.Since(cached.ts) < ttl {
+		data := cached.data
 		apiMu.Unlock()
-		return c.data, nil
+		return data, nil
+	}
+	prevETag := ""
+	var prevData []byte
+	if hasCached {
+		prevETag = cached.etag
+		prevData = cached.data
 	}
 	apiMu.Unlock()
 
@@ -113,12 +135,23 @@ func apiGet(path string) ([]byte, error) {
 			return nil, err
 		}
 		setProviderHeaders(req, srvCfg.Provider, token)
+		if prevETag != "" {
+			req.Header.Set("If-None-Match", prevETag)
+		}
 
 		resp, err := apiHTTPClient.Do(req)
 		if err != nil {
 			return nil, err
 		}
 		defer resp.Body.Close()
+
+		if resp.StatusCode == http.StatusNotModified && len(prevData) > 0 {
+			apiMu.Lock()
+			apiCache[path] = apiCacheEntry{ts: time.Now(), etag: prevETag, data: prevData}
+			apiMu.Unlock()
+			return prevData, nil
+		}
+
 		body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 		if err != nil {
 			return nil, err
@@ -127,15 +160,19 @@ func apiGet(path string) ([]byte, error) {
 			return nil, fmt.Errorf("%s API %d", srvCfg.Provider, resp.StatusCode)
 		}
 
+		newETag := strings.TrimSpace(resp.Header.Get("ETag"))
 		apiMu.Lock()
-		if len(apiCache) > 256 {
+		if len(apiCache) >= 512 {
 			for k, e := range apiCache {
-				if time.Since(e.ts) > 30*time.Second {
+				if time.Since(e.ts) > 5*time.Minute {
 					delete(apiCache, k)
 				}
 			}
+			if len(apiCache) >= 512 {
+				apiCache = map[string]apiCacheEntry{}
+			}
 		}
-		apiCache[path] = apiCacheEntry{ts: time.Now(), data: body}
+		apiCache[path] = apiCacheEntry{ts: time.Now(), etag: newETag, data: body}
 		apiMu.Unlock()
 		return body, nil
 	})
@@ -468,19 +505,8 @@ func getRepoWeights(repo string, isPR bool) []stepWeight {
 		runDirs = runDirs[:5]
 	}
 
-	active := readActiveState(repo)
-	activeRun := 0
-	if active != nil {
-		if arn, ok := active["run_number"].(float64); ok {
-			activeRun = int(arn)
-		}
-	}
-
 	totals := map[string][]float64{}
 	for _, r := range runDirs {
-		if activeRun > 0 && r.num == activeRun {
-			continue
-		}
 		allExist := true
 		for _, w := range releaseWeights {
 			if _, err := os.Stat(filepath.Join(rdir, r.name, w.Platform+".log")); err != nil {
@@ -703,6 +729,23 @@ func readActiveState(repo string) map[string]any {
 	return nil
 }
 
+func readActiveStateForRun(repo string, runNum int) map[string]any {
+	logRoot := srvCfg.LogDir
+	p := filepath.Join(logRoot, repo, fmt.Sprintf("run-%d", runNum), "active.json")
+	if raw, err := os.ReadFile(p); err == nil {
+		var d map[string]any
+		if json.Unmarshal(raw, &d) == nil {
+			return d
+		}
+	}
+	if a := readActiveState(repo); a != nil {
+		if arn, ok := a["run_number"].(float64); ok && int(arn) == runNum {
+			return a
+		}
+	}
+	return nil
+}
+
 func loadMetaGlob(base, pattern string) []map[string]any {
 	var out []map[string]any
 	matches, _ := filepath.Glob(filepath.Join(base, pattern))
@@ -886,7 +929,11 @@ func fetchGitHubRuns(repo string) ([]map[string]any, error) {
 		jobs := []map[string]any{{"name": r.Name, "status": normStatus}}
 
 		if r.Status != "completed" || idx < 5 {
-			if jb, jerr := apiGet(fmt.Sprintf("/repos/%s/actions/runs/%d/jobs?per_page=50", escRepo, r.ID)); jerr == nil {
+			jobTTL := 2 * time.Second
+			if r.Status == "completed" {
+				jobTTL = 10 * time.Minute
+			}
+			if jb, jerr := apiGetWithTTL(fmt.Sprintf("/repos/%s/actions/runs/%d/jobs?per_page=50", escRepo, r.ID), jobTTL); jerr == nil {
 				var jr struct {
 					Jobs []struct {
 						Name       string `json:"name"`
@@ -925,6 +972,34 @@ func fetchGitHubRuns(repo string) ([]map[string]any, error) {
 }
 
 func buildRepoStatus(repo string) (map[string]any, error) {
+	key := "repo:" + repo
+	statusMu.Lock()
+	if c, ok := statusCache[key]; ok && time.Since(c.ts) < 1*time.Second {
+		statusMu.Unlock()
+		return c.data, nil
+	}
+	statusMu.Unlock()
+
+	v, err, _ := statusFlight.Do(key, func() (any, error) {
+		res, err := buildRepoStatusUncached(repo)
+		if err != nil {
+			return nil, err
+		}
+		statusMu.Lock()
+		if len(statusCache) >= 128 {
+			statusCache = map[string]statusCacheEntry{}
+		}
+		statusCache[key] = statusCacheEntry{ts: time.Now(), data: res}
+		statusMu.Unlock()
+		return res, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return v.(map[string]any), nil
+}
+
+func buildRepoStatusUncached(repo string) (map[string]any, error) {
 	var runs []map[string]any
 	var err error
 	if srvCfg.Provider == "github" {
@@ -971,12 +1046,7 @@ func buildRepoStatus(repo string) (map[string]any, error) {
 		r["artifacts"] = listRunArtifacts(repo, rn)
 
 		if r["status"] == "running" {
-			var actForRun map[string]any
-			if active != nil {
-				if arn, ok := active["run_number"].(float64); ok && int(arn) == rn {
-					actForRun = active
-				}
-			}
+			actForRun := readActiveStateForRun(repo, rn)
 			r["progress"] = computeWeightedProgress(repo, rn, r["event"] == "pull_request", actForRun)
 		}
 	}
@@ -1029,6 +1099,25 @@ func buildRepoStatus(repo string) (map[string]any, error) {
 }
 
 func buildOverview() map[string]any {
+	const key = "overview"
+	statusMu.Lock()
+	if c, ok := statusCache[key]; ok && time.Since(c.ts) < 1*time.Second {
+		statusMu.Unlock()
+		return c.data
+	}
+	statusMu.Unlock()
+
+	v, _, _ := statusFlight.Do(key, func() (any, error) {
+		res := buildOverviewUncached()
+		statusMu.Lock()
+		statusCache[key] = statusCacheEntry{ts: time.Now(), data: res}
+		statusMu.Unlock()
+		return res, nil
+	})
+	return v.(map[string]any)
+}
+
+func buildOverviewUncached() map[string]any {
 	repos := discoverRepos()
 	summaries := []map[string]any{}
 	activeBuilds := []map[string]any{}

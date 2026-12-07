@@ -112,8 +112,10 @@ func repoShortName(repo string) string {
 
 func writeActiveState(logRoot, repo, runNum, step, platform string) {
 	logDir := filepath.Join(logRoot, repo)
-	_ = os.MkdirAll(logDir, 0o775)
+	runDir := filepath.Join(logDir, "run-"+runNum)
+	_ = os.MkdirAll(runDir, 0o775)
 	_ = os.Chmod(logDir, 0o775)
+	_ = os.Chmod(runDir, 0o775)
 	rn, _ := strconv.Atoi(runNum)
 	b, _ := json.Marshal(map[string]any{
 		"repo":       repo,
@@ -121,8 +123,13 @@ func writeActiveState(logRoot, repo, runNum, step, platform string) {
 		"step":       step,
 		"platform":   platform,
 	})
+	payload := append(b, '\n')
+	tmpRun := filepath.Join(runDir, fmt.Sprintf(".active.json.tmp.%d", os.Getpid()))
+	if os.WriteFile(tmpRun, payload, 0o664) == nil {
+		_ = os.Rename(tmpRun, filepath.Join(runDir, "active.json"))
+	}
 	tmp := filepath.Join(logDir, fmt.Sprintf(".active.json.tmp.%d", os.Getpid()))
-	if os.WriteFile(tmp, append(b, '\n'), 0o664) == nil {
+	if os.WriteFile(tmp, payload, 0o664) == nil {
 		_ = os.Rename(tmp, filepath.Join(logDir, "active.json"))
 	}
 }
