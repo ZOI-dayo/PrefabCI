@@ -188,8 +188,22 @@ func ensureLibraryLink(cacheRoot, repo, platform, workspace string) (func(), err
 	}, nil
 }
 
+const ciBuildCSMeta = `fileFormatVersion: 2
+guid: 7b6e3f8a9c4d4f128a1b5c6d7e8f9a01
+MonoImporter:
+  externalObjects: {}
+  serializedVersion: 2
+  defaultReferences: []
+  executionOrder: 0
+  icon: {instanceID: 0}
+  userData: 
+  assetBundleName: 
+  assetBundleVariant: 
+`;
+
 func ensureCIBuildCS(workspace string) (func(), error) {
 	target := filepath.Join(workspace, "Assets", "Editor", "CIBuild.cs")
+	metaTarget := target + ".meta"
 	if _, err := os.Stat(target); err == nil {
 		return func() {}, nil
 	}
@@ -199,7 +213,18 @@ func ensureCIBuildCS(workspace string) (func(), error) {
 	if err := os.WriteFile(target, embeddedCIBuildCS, 0o644); err != nil {
 		return nil, err
 	}
-	return func() { _ = os.Remove(target) }, nil
+	wroteMeta := false
+	if _, err := os.Stat(metaTarget); os.IsNotExist(err) {
+		if os.WriteFile(metaTarget, []byte(ciBuildCSMeta), 0o644) == nil {
+			wroteMeta = true
+		}
+	}
+	return func() {
+		_ = os.Remove(target)
+		if wroteMeta {
+			_ = os.Remove(metaTarget)
+		}
+	}, nil
 }
 
 func runUnityAndStream(ctx context.Context, unityBin string, unityArgs []string, unityLog, destLog string) error {
@@ -489,7 +514,7 @@ func cmdBuildWebGL(ctx context.Context) error {
 
 	outDir := filepath.Join(ws, "build", "WebGL")
 	args := []string{
-		"-batchmode", "-nographics", "-quit",
+		"-batchmode", "-nographics", "-quit", "-disable-assembly-updater",
 		"-projectPath", ws,
 		"-buildTarget", "WebGL",
 		"-executeMethod", "CIBuild.Build",
@@ -498,10 +523,21 @@ func cmdBuildWebGL(ctx context.Context) error {
 		"-ciOutput", outDir,
 		"-logFile", unityLog,
 	}
+	webglOpt := strings.TrimSpace(os.Getenv("UNITY_WEBGL_OPTIMIZATION"))
+	if webglOpt == "" && eventName == "pull_request" {
+		webglOpt = "buildtimes"
+	}
+	if webglOpt != "" {
+		args = append(args, "-ciWebGLOptimization", webglOpt)
+	}
 	if err := runUnityAndStream(ctx, unityBin, args, unityLog, webglLog); err != nil {
 		return err
 	}
 
+	brotliQuality := "5"
+	if eventName == "pull_request" {
+		brotliQuality = "2"
+	}
 	buildSub := filepath.Join(outDir, "Build")
 	var wg sync.WaitGroup
 	var compErr error
@@ -512,7 +548,7 @@ func cmdBuildWebGL(ctx context.Context) error {
 			wg.Add(1)
 			go func(p string) {
 				defer wg.Done()
-				c := exec.Command("brotli", "-q", "5", "-f", "-o", p+".br", p)
+				c := exec.Command("brotli", "-q", brotliQuality, "-f", "-o", p+".br", p)
 				if out, err := c.CombinedOutput(); err != nil {
 					errMu.Lock()
 					compErr = fmt.Errorf("brotli %s: %v: %s", p, err, out)
@@ -699,7 +735,7 @@ func cmdBuildDesktop(ctx context.Context, platform, target, outName, label strin
 	}
 
 	args := []string{
-		"-batchmode", "-nographics", "-quit",
+		"-batchmode", "-nographics", "-quit", "-disable-assembly-updater",
 		"-projectPath", ws,
 		"-buildTarget", target,
 		"-executeMethod", "CIBuild.Build",
@@ -723,7 +759,7 @@ func cmdBuildDesktop(ctx context.Context, platform, target, outName, label strin
 	artPath := filepath.Join(artDir, zipName)
 
 	_ = os.Remove(zipTmp)
-	zipCmd := exec.Command("zip", "-r", "-y", "-q", zipTmp, ".", "-x", "*_BackUpThisFolder_ButDontShipItWithYourGame*")
+	zipCmd := exec.Command("zip", "-1", "-r", "-y", "-q", zipTmp, ".", "-x", "*_BackUpThisFolder_ButDontShipItWithYourGame*", "*_BurstDebugInformation_DoNotShip*")
 	zipCmd.Dir = outDir
 	if out, err := zipCmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("zip %s: %v: %s", zipName, err, out)

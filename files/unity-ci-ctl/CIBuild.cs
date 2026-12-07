@@ -8,10 +8,24 @@ public static class CIBuild
 {
     public static void Build()
     {
+        try
+        {
+            BuildInternal();
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"[CIBuild] Fatal error: {ex}");
+            EditorApplication.Exit(1);
+        }
+    }
+
+    private static void BuildInternal()
+    {
         var args = Environment.GetCommandLineArgs();
         string targetArg = GetArg(args, "-ciTarget") ?? "WebGL";
         string outputPath = GetArg(args, "-ciOutput") ?? "build/WebGL";
         string compArg = GetArg(args, "-ciWebGLCompression");
+        string webglOptArg = GetArg(args, "-ciWebGLOptimization");
 
         BuildTarget target = targetArg switch
         {
@@ -42,6 +56,11 @@ public static class CIBuild
             Console.WriteLine($"[CIBuild] WebGL compressionFormat set to {PlayerSettings.WebGL.compressionFormat}");
         }
 
+        if (target == BuildTarget.WebGL && !string.IsNullOrEmpty(webglOptArg))
+        {
+            ApplyWebGLOptimization(webglOptArg);
+        }
+
         var addrType = Type.GetType("UnityEditor.AddressableAssets.Settings.AddressableAssetSettings, Unity.Addressables.Editor");
         if (addrType != null)
         {
@@ -67,7 +86,9 @@ public static class CIBuild
                 if (buildMethod != null)
                 {
                     Console.WriteLine("[CIBuild] Building Addressables player content...");
-                    buildMethod.Invoke(null, null);
+                    var ret = buildMethod.Invoke(null, null);
+                    if (ret is bool ok && !ok)
+                        throw new Exception("[CIBuild] Addressables build failed.");
                     Console.WriteLine("[CIBuild] Addressables build finished.");
                 }
             }
@@ -102,11 +123,46 @@ public static class CIBuild
             throw new Exception($"[CIBuild] Build failed with result: {summary.result}");
     }
 
+    private static void ApplyWebGLOptimization(string optArg)
+    {
+        string enumName = optArg.Trim().ToLowerInvariant() switch
+        {
+            "buildtimes" => "BuildTimes",
+            "disksize" => "DiskSize",
+            "disksizelto" => "DiskSizeLTO",
+            "runtimespeed" => "RuntimeSpeed",
+            "runtimespeedlto" => "RuntimeSpeedLTO",
+            _ => null
+        };
+        if (enumName == null)
+        {
+            Console.WriteLine($"[CIBuild] Ignoring unknown -ciWebGLOptimization value: {optArg}");
+            return;
+        }
+        try
+        {
+            var ubsType = Type.GetType("UnityEditor.WebGL.UserBuildSettings, UnityEditor.WebGL.Extensions");
+            var optEnum = Type.GetType("UnityEditor.WebGL.WasmCodeOptimization, UnityEditor.WebGL.Extensions");
+            var prop = ubsType?.GetProperty("codeOptimization");
+            if (ubsType != null && optEnum != null && prop != null)
+            {
+                var val = Enum.Parse(optEnum, enumName, true);
+                prop.SetValue(null, val);
+                Console.WriteLine($"[CIBuild] WebGL codeOptimization set to {enumName}");
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[CIBuild] Could not set WebGL codeOptimization ({enumName}): {ex.Message}");
+        }
+    }
+
     private static string GetArg(string[] args, string name)
     {
         for (int i = 0; i < args.Length - 1; i++)
         {
-            if (args[i] == name) return args[i + 1];
+            if (args[i] == name && !args[i + 1].StartsWith("-"))
+                return args[i + 1];
         }
         return null;
     }
