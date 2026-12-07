@@ -4,10 +4,13 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/url"
 	"os"
@@ -135,20 +138,46 @@ func appendTimestampedLine(logPath, line string) {
 	_, _ = fmt.Fprintf(f, "[%s] %s\n", ts, line)
 }
 
+func acquireFlock(lockPath string) (func(), error) {
+	if err := os.MkdirAll(filepath.Dir(lockPath), 0o755); err != nil {
+		return nil, err
+	}
+	lf, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX); err != nil {
+		_ = lf.Close()
+		return nil, err
+	}
+	return func() {
+		_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
+		_ = lf.Close()
+	}, nil
+}
+
 func ensureLibraryLink(cacheRoot, repo, platform, workspace string) (func(), error) {
+	lockPath := filepath.Join(cacheRoot, repo, platform, ".library.lock")
+	unlock, err := acquireFlock(lockPath)
+	if err != nil {
+		return nil, err
+	}
 	cacheLib := filepath.Join(cacheRoot, repo, platform, "Library")
 	if err := os.MkdirAll(cacheLib, 0o755); err != nil {
+		unlock()
 		return nil, err
 	}
 	wsLib := filepath.Join(workspace, "Library")
 	_ = os.RemoveAll(wsLib)
 	if err := os.Symlink(cacheLib, wsLib); err != nil {
+		unlock()
 		return nil, err
 	}
 	return func() {
 		if fi, err := os.Lstat(wsLib); err == nil && (fi.Mode()&os.ModeSymlink) != 0 {
 			_ = os.Remove(wsLib)
 		}
+		unlock()
 	}, nil
 }
 
@@ -172,6 +201,18 @@ func runUnityAndStream(ctx context.Context, unityBin string, unityArgs []string,
 
 	stopCh := make(chan struct{})
 	doneCh := make(chan struct{})
+	var tailMu sync.Mutex
+	tailLines := make([]string, 0, 60)
+	pushTail := func(line string) {
+		tailMu.Lock()
+		if len(tailLines) >= 60 {
+			copy(tailLines, tailLines[1:])
+			tailLines[len(tailLines)-1] = line
+		} else {
+			tailLines = append(tailLines, line)
+		}
+		tailMu.Unlock()
+	}
 
 	go func() {
 		defer close(doneCh)
@@ -186,31 +227,61 @@ func runUnityAndStream(ctx context.Context, unityBin string, unityArgs []string,
 		}
 		defer out.Close()
 
-		reader := bufio.NewReader(f)
+		bw := bufio.NewWriterSize(out, 64*1024)
+		defer bw.Flush()
+		reader := bufio.NewReaderSize(f, 64*1024)
+		var partial strings.Builder
+		writeLine := func(line string) {
+			line = strings.TrimRight(line, "\r\n")
+			ts := time.Now().UTC().Format("15:04:05")
+			_, _ = fmt.Fprintf(bw, "[%s] %s\n", ts, line)
+			pushTail(line)
+		}
+
 		for {
-			line, err := reader.ReadString('\n')
-			if len(line) > 0 {
-				line = strings.TrimRight(line, "\r\n")
-				ts := time.Now().UTC().Format("15:04:05")
-				_, _ = fmt.Fprintf(out, "[%s] %s\n", ts, line)
+			chunk, err := reader.ReadString('\n')
+			if len(chunk) > 0 {
+				if strings.HasSuffix(chunk, "\n") {
+					if partial.Len() > 0 {
+						partial.WriteString(chunk)
+						writeLine(partial.String())
+						partial.Reset()
+					} else {
+						writeLine(chunk)
+					}
+				} else {
+					partial.WriteString(chunk)
+				}
 			}
 			if err == io.EOF {
+				_ = bw.Flush()
 				select {
 				case <-stopCh:
 					for {
-						l2, e2 := reader.ReadString('\n')
-						if len(l2) > 0 {
-							l2 = strings.TrimRight(l2, "\r\n")
-							ts := time.Now().UTC().Format("15:04:05")
-							_, _ = fmt.Fprintf(out, "[%s] %s\n", ts, l2)
+						c2, e2 := reader.ReadString('\n')
+						if len(c2) > 0 {
+							partial.WriteString(c2)
+							if strings.HasSuffix(c2, "\n") {
+								writeLine(partial.String())
+								partial.Reset()
+							}
 						}
 						if e2 != nil {
+							if partial.Len() > 0 {
+								writeLine(partial.String())
+								partial.Reset()
+							}
+							_ = bw.Flush()
 							return
 						}
 					}
 				case <-time.After(150 * time.Millisecond):
 				}
 			} else if err != nil {
+				if partial.Len() > 0 {
+					writeLine(partial.String())
+				}
+				_ = bw.Flush()
 				return
 			}
 		}
@@ -232,15 +303,12 @@ func runUnityAndStream(ctx context.Context, unityBin string, unityArgs []string,
 	<-doneCh
 
 	if runErr != nil {
-		if raw, err := os.ReadFile(unityLog); err == nil {
-			lines := strings.Split(string(raw), "\n")
-			start := 0
-			if len(lines) > 60 {
-				start = len(lines) - 60
-			}
+		tailMu.Lock()
+		if len(tailLines) > 0 {
 			fmt.Println("=== Unity build failed (tail) ===")
-			fmt.Println(strings.Join(lines[start:], "\n"))
+			fmt.Println(strings.Join(tailLines, "\n"))
 		}
+		tailMu.Unlock()
 	}
 	return runErr
 }
@@ -265,7 +333,29 @@ func chmodTree(root string) error {
 }
 
 func copyDir(src, dst string) error {
-	return exec.Command("cp", "-a", src, dst).Run()
+	return filepath.WalkDir(src, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing symlink in build output: %s", p)
+		}
+		rel, err := filepath.Rel(src, p)
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(dst, rel)
+		if d.IsDir() {
+			return os.MkdirAll(target, 0o755)
+		}
+		if err := copyFile(p, target); err != nil {
+			return err
+		}
+		if info, err := d.Info(); err == nil && info.Mode().Perm()&0o111 != 0 {
+			return os.Chmod(target, 0o755)
+		}
+		return nil
+	})
 }
 
 func cmdLFSPull(ctx context.Context) error {
@@ -292,6 +382,11 @@ func cmdLFSPull(ctx context.Context) error {
 	if err := os.MkdirAll(lfsCache, 0o755); err != nil {
 		return err
 	}
+	unlockLFS, err := acquireFlock(filepath.Join(cacheRoot, repo, ".lfs.lock"))
+	if err != nil {
+		return err
+	}
+	defer unlockLFS()
 
 	cfg := exec.CommandContext(ctx, "git", "-C", ws, "config", "lfs.storage", lfsCache)
 	if out, err := cfg.CombinedOutput(); err != nil {
@@ -470,6 +565,7 @@ func cmdBuildWebGL(ctx context.Context) error {
 	targetDir := filepath.Join(repoDeploy, subdir)
 	tmpDir := fmt.Sprintf("%s.tmp.%d", targetDir, os.Getpid())
 	_ = os.RemoveAll(tmpDir)
+	defer os.RemoveAll(tmpDir)
 	if err := copyDir(outDir, tmpDir); err != nil {
 		return err
 	}
@@ -492,8 +588,25 @@ func cmdBuildWebGL(ctx context.Context) error {
 	if err := chmodTree(tmpDir); err != nil {
 		return err
 	}
-	_ = os.RemoveAll(targetDir)
-	return os.Rename(tmpDir, targetDir)
+	oldDir := fmt.Sprintf("%s.old.%d", targetDir, os.Getpid())
+	_ = os.RemoveAll(oldDir)
+	hadOld := false
+	if _, err := os.Stat(targetDir); err == nil {
+		if err := os.Rename(targetDir, oldDir); err != nil {
+			return err
+		}
+		hadOld = true
+	}
+	if err := os.Rename(tmpDir, targetDir); err != nil {
+		if hadOld {
+			_ = os.Rename(oldDir, targetDir)
+		}
+		return err
+	}
+	if hadOld {
+		_ = os.RemoveAll(oldDir)
+	}
+	return nil
 }
 
 func cmdBuildDesktop(ctx context.Context, platform, target, outName, label string) error {
@@ -625,8 +738,12 @@ func cmdBuildDesktop(ctx context.Context, platform, target, outName, label strin
 	}
 	sizeStr := fmt.Sprintf("%.1f MB", float64(fi.Size())/(1024*1024))
 
-	updateDownloadMeta(filepath.Join(dlDir, "meta.json"), refSlug, sha, platform, label, zipName, sizeStr, fmt.Sprintf("/repos/%s/downloads/%s", repo, refSlug))
-	updateDownloadMeta(filepath.Join(artDir, "meta.json"), refSlug, sha, platform, label, zipName, sizeStr, fmt.Sprintf("/repos/%s/artifacts/run-%s", repo, runNum))
+	if err := updateDownloadMeta(filepath.Join(dlDir, "meta.json"), refSlug, sha, platform, label, zipName, sizeStr, fmt.Sprintf("/repos/%s/downloads/%s", repo, refSlug)); err != nil {
+		return err
+	}
+	if err := updateDownloadMeta(filepath.Join(artDir, "meta.json"), refSlug, sha, platform, label, zipName, sizeStr, fmt.Sprintf("/repos/%s/artifacts/run-%s", repo, runNum)); err != nil {
+		return err
+	}
 
 	_ = chmodTree(dlDir)
 	_ = chmodTree(artDir)
@@ -651,15 +768,24 @@ type dlMeta struct {
 	Files     []dlFile `json:"files"`
 }
 
-func updateDownloadMeta(metaPath, refSlug, sha, platform, label, zipName, sizeStr, baseURL string) {
-	lockPath := metaPath + ".lock"
-	if lf, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o644); err == nil {
-		_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_EX)
-		defer func() {
-			_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
-			_ = lf.Close()
-		}()
+func metaLockPath(metaPath string) string {
+	lockRoot := os.Getenv("CACHE_ROOT")
+	if lockRoot == "" {
+		lockRoot = os.TempDir()
+	} else {
+		lockRoot = filepath.Join(lockRoot, ".locks")
 	}
+	sum := sha256.Sum256([]byte(metaPath))
+	return filepath.Join(lockRoot, "meta-"+hex.EncodeToString(sum[:8])+".lock")
+}
+
+func updateDownloadMeta(metaPath, refSlug, sha, platform, label, zipName, sizeStr, baseURL string) error {
+	unlock, err := acquireFlock(metaLockPath(metaPath))
+	if err != nil {
+		return fmt.Errorf("lock %s: %w", metaPath, err)
+	}
+	defer unlock()
+
 	var m dlMeta
 	if raw, err := os.ReadFile(metaPath); err == nil {
 		_ = json.Unmarshal(raw, &m)
@@ -685,11 +811,16 @@ func updateDownloadMeta(metaPath, refSlug, sha, platform, label, zipName, sizeSt
 	m.Commit = sha
 	m.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 	m.Files = filtered
-	b, _ := json.MarshalIndent(m, "", "  ")
-	tmpPath := fmt.Sprintf("%s.tmp.%d", metaPath, os.Getpid())
-	if os.WriteFile(tmpPath, b, 0o644) == nil {
-		_ = os.Rename(tmpPath, metaPath)
+	b, err := json.MarshalIndent(m, "", "  ")
+	if err != nil {
+		return err
 	}
+	tmpPath := fmt.Sprintf("%s.tmp.%d", metaPath, os.Getpid())
+	defer os.Remove(tmpPath)
+	if err := os.WriteFile(tmpPath, b, 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmpPath, metaPath)
 }
 
 func pruneOldDirs(parent string, keep int) {
@@ -861,7 +992,9 @@ func cmdCleanupPR() error {
 	deployRoot := os.Getenv("DEPLOY_ROOT")
 	d := filepath.Join(deployRoot, "repos", repo, "pr-"+prNum)
 	if _, err := os.Stat(d); err == nil {
-		_ = os.RemoveAll(d)
+		if err := os.RemoveAll(d); err != nil {
+			return fmt.Errorf("remove %s: %w", d, err)
+		}
 		fmt.Println("Removed", d)
 	}
 	return nil
