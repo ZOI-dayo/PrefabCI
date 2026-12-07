@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -56,10 +57,11 @@ var (
 )
 
 type issueCacheEntry struct {
-	mtime int64
-	size  int64
-	errs  int
-	warns int
+	mtime  int64
+	size   int64
+	offset int64
+	errs   int
+	warns  int
 }
 
 type apiCacheEntry struct {
@@ -364,10 +366,20 @@ func countLogIssues(logPath string) (int, int, int64) {
 	mt := st.ModTime().UnixNano()
 	sz := st.Size()
 
+	var startOffset int64
+	var errs, warns int
+
 	issueMu.Lock()
-	if c, ok := issueCache[logPath]; ok && c.mtime == mt && c.size == sz {
-		issueMu.Unlock()
-		return c.errs, c.warns, sz
+	if c, ok := issueCache[logPath]; ok {
+		if c.mtime == mt && c.size == sz {
+			issueMu.Unlock()
+			return c.errs, c.warns, sz
+		}
+		if sz >= c.offset && c.offset > 0 {
+			startOffset = c.offset
+			errs = c.errs
+			warns = c.warns
+		}
 	}
 	issueMu.Unlock()
 
@@ -377,24 +389,43 @@ func countLogIssues(logPath string) (int, int, int64) {
 	}
 	defer f.Close()
 
-	errs, warns := 0, 0
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
-	for sc.Scan() {
-		line := sc.Text()
-		body := line
-		if m := tsRe.FindStringSubmatch(line); m != nil {
-			body = m[2]
+	if startOffset > 0 {
+		if _, err := f.Seek(startOffset, io.SeekStart); err != nil {
+			startOffset = 0
+			errs, warns = 0, 0
+			_, _ = f.Seek(0, io.SeekStart)
 		}
-		if errorRe.MatchString(body) {
-			errs++
-		} else if warnRe.MatchString(body) {
-			warns++
+	}
+
+	newOffset := startOffset
+	reader := bufio.NewReaderSize(f, 64*1024)
+	for {
+		line, readErr := reader.ReadString('\n')
+		if len(line) > 0 {
+			if strings.HasSuffix(line, "\n") || readErr != io.EOF {
+				newOffset += int64(len(line))
+				trimmed := strings.TrimRight(line, "\r\n")
+				body := trimmed
+				if m := tsRe.FindStringSubmatch(trimmed); m != nil {
+					body = m[2]
+				}
+				if errorRe.MatchString(body) {
+					errs++
+				} else if warnRe.MatchString(body) {
+					warns++
+				}
+			}
+		}
+		if readErr != nil {
+			break
 		}
 	}
 
 	issueMu.Lock()
-	issueCache[logPath] = issueCacheEntry{mtime: mt, size: sz, errs: errs, warns: warns}
+	if len(issueCache) >= 1024 {
+		issueCache = map[string]issueCacheEntry{}
+	}
+	issueCache[logPath] = issueCacheEntry{mtime: mt, size: sz, offset: newOffset, errs: errs, warns: warns}
 	issueMu.Unlock()
 	return errs, warns, sz
 }
@@ -686,6 +717,9 @@ func computeWeightedProgress(repo string, runNum int, isPR bool, active map[stri
 
 	progKey := fmt.Sprintf("%s#%d", repo, runNum)
 	progMu.Lock()
+	if len(maxProgress) >= 1024 {
+		maxProgress = map[string]int{}
+	}
 	if prev, ok := maxProgress[progKey]; ok && pct < prev {
 		pct = prev
 	} else {
@@ -1179,7 +1213,10 @@ func getLogsPayload(repo, runNum, plat, levelFilter, query string, offset int64)
 		}
 		defer f.Close()
 		qLow := strings.ToLower(query)
-		filtered := []logMessage{}
+		const maxRing = 500
+		ring := make([]logMessage, maxRing)
+		ringIdx := 0
+		total := 0
 		sc := bufio.NewScanner(f)
 		sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
 		var cur *logMessage
@@ -1201,7 +1238,9 @@ func getLogsPayload(repo, runNum, plat, levelFilter, query string, offset int64)
 				}
 			}
 			if keep {
-				filtered = append(filtered, *cur)
+				ring[ringIdx] = *cur
+				ringIdx = (ringIdx + 1) % maxRing
+				total++
 			}
 			cur = nil
 		}
@@ -1237,10 +1276,17 @@ func getLogsPayload(repo, runNum, plat, levelFilter, query string, offset int64)
 			id++
 		}
 		flushCur()
-		total := len(filtered)
-		trunc := total > 500
-		if trunc {
-			filtered = filtered[total-500:]
+		trunc := total > maxRing
+		var filtered []logMessage
+		if total == 0 {
+			filtered = []logMessage{}
+		} else if !trunc {
+			filtered = make([]logMessage, total)
+			copy(filtered, ring[:total])
+		} else {
+			filtered = make([]logMessage, maxRing)
+			copy(filtered, ring[ringIdx:])
+			copy(filtered[maxRing-ringIdx:], ring[:ringIdx])
 		}
 		return map[string]any{
 			"repo":          repo,
@@ -1339,7 +1385,31 @@ func handleWS(w http.ResponseWriter, r *http.Request) {
 	query := ""
 	var offset int64 = -1
 
+	var wg sync.WaitGroup
+	wg.Add(1)
 	go func() {
+		defer wg.Done()
+		defer cancel()
+		pingTicker := time.NewTicker(30 * time.Second)
+		defer pingTicker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-pingTicker.C:
+				pctx, pcancel := context.WithTimeout(ctx, 5*time.Second)
+				err := conn.Ping(pctx)
+				pcancel()
+				if err != nil {
+					return
+				}
+			}
+		}
+	}()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
 		defer cancel()
 		lastSnap := ""
 		var lastGen uint64
@@ -1425,8 +1495,9 @@ func handleWS(w http.ResponseWriter, r *http.Request) {
 		}
 
 		rp := safeRepo(msg.Repo)
-		if rp != "" && !isKnownRepo(rp) {
-			rp = ""
+		if msg.Repo != "" && (rp == "" || !isKnownRepo(rp)) {
+			_ = sendJSON(map[string]any{"type": "error", "error": "repository not found in CI portal"})
+			continue
 		}
 		pl := strings.ToLower(strings.TrimSpace(msg.Platform))
 		if pl != "" && !validPlatRe.MatchString(pl) {
@@ -1462,6 +1533,8 @@ func handleWS(w http.ResponseWriter, r *http.Request) {
 		} else {
 			if st, err := buildRepoStatus(rp); err == nil {
 				_ = sendJSON(map[string]any{"type": "status", "data": st})
+			} else {
+				_ = sendJSON(map[string]any{"type": "error", "error": "failed to load repository status"})
 			}
 			if v == "detail" && rn != "" && pl != "" {
 				if lp := getLogsPayload(rp, rn, pl, lv, q, 0); lp != nil {
@@ -1475,6 +1548,8 @@ func handleWS(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	cancel()
+	wg.Wait()
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
@@ -1486,6 +1561,7 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 }
 
 func writeEmbeddedDist(deployRoot string) error {
+	_ = os.RemoveAll(filepath.Join(deployRoot, "assets"))
 	return fs.WalkDir(embeddedDist, "dist", func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -1512,7 +1588,7 @@ func writeEmbeddedDist(deployRoot string) error {
 	})
 }
 
-func cmdServe(_ context.Context) error {
+func cmdServe(ctx context.Context) error {
 	var err error
 	if srvCfg.Port, err = requireEnv("CI_STATUS_PORT"); err != nil {
 		return err
@@ -1544,14 +1620,14 @@ func cmdServe(_ context.Context) error {
 	}
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("/api/ws", handleWS)
-	mux.HandleFunc("/api/health", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET /api/ws", handleWS)
+	mux.HandleFunc("GET /api/health", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]bool{"ok": true})
 	})
-	mux.HandleFunc("/api/repos", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET /api/repos", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, buildOverview())
 	})
-	mux.HandleFunc("/api/status", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET /api/status", func(w http.ResponseWriter, r *http.Request) {
 		rp := safeRepo(r.URL.Query().Get("repo"))
 		if rp == "" {
 			writeJSON(w, 400, map[string]string{"error": "missing or invalid repo query parameter"})
@@ -1563,12 +1639,13 @@ func cmdServe(_ context.Context) error {
 		}
 		st, err := buildRepoStatus(rp)
 		if err != nil {
-			writeJSON(w, 502, map[string]string{"error": err.Error()})
+			fmt.Fprintf(os.Stderr, "[server] status error for %s: %v\n", rp, err)
+			writeJSON(w, 502, map[string]string{"error": "failed to query CI provider"})
 			return
 		}
 		writeJSON(w, 200, st)
 	})
-	mux.HandleFunc("/api/logs/", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET /api/logs/", func(w http.ResponseWriter, r *http.Request) {
 		parts := strings.Split(strings.Trim(strings.TrimPrefix(r.URL.Path, "/api/logs/"), "/"), "/")
 		if len(parts) != 4 {
 			writeJSON(w, 400, map[string]string{"error": "expected /api/logs/<owner>/<repo>/<run>/<platform>"})
@@ -1580,8 +1657,24 @@ func cmdServe(_ context.Context) error {
 			writeJSON(w, 400, map[string]string{"error": "invalid repo or platform"})
 			return
 		}
-		off, _ := strconv.ParseInt(r.URL.Query().Get("offset"), 10, 64)
-		pl := getLogsPayload(rp, parts[2], plat, strings.ToLower(r.URL.Query().Get("level")), strings.TrimSpace(r.URL.Query().Get("q")), off)
+		var off int64
+		if rawOff := strings.TrimSpace(r.URL.Query().Get("offset")); rawOff != "" {
+			parsedOff, perr := strconv.ParseInt(rawOff, 10, 64)
+			if perr != nil || parsedOff < 0 {
+				writeJSON(w, 400, map[string]string{"error": "invalid offset query parameter"})
+				return
+			}
+			off = parsedOff
+		}
+		lvl := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("level")))
+		if lvl == "" {
+			lvl = "all"
+		}
+		if lvl != "all" && lvl != "error" && lvl != "warn" {
+			writeJSON(w, 400, map[string]string{"error": "invalid level query parameter"})
+			return
+		}
+		pl := getLogsPayload(rp, parts[2], plat, lvl, strings.TrimSpace(r.URL.Query().Get("q")), off)
 		if pl == nil {
 			writeJSON(w, 404, map[string]string{"error": "log not found"})
 			return
@@ -1590,6 +1683,23 @@ func cmdServe(_ context.Context) error {
 	})
 
 	addr := "127.0.0.1:" + srvCfg.Port
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 20,
+	}
+	go func() {
+		<-ctx.Done()
+		sctx, scancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer scancel()
+		_ = srv.Shutdown(sctx)
+	}()
+
 	fmt.Println("unity-ci-ctl serving on", addr)
-	return http.ListenAndServe(addr, mux)
+	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
+	return nil
 }
