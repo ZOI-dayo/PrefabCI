@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"crypto/md5"
 	"crypto/sha1"
 	"crypto/sha256"
@@ -195,7 +196,6 @@ func pruneUnityVersions(versionsDir string, maxVersions int, keepVersion, logPat
 		_ = os.RemoveAll(filepath.Join(versionsDir, v.name))
 		_ = syscall.Flock(int(lf.Fd()), syscall.LOCK_UN)
 		_ = lf.Close()
-		_ = os.Remove(useLockPath)
 		excess--
 	}
 }
@@ -252,6 +252,7 @@ func fetchUnityRelease(version string) (*selectedUnityDownload, error) {
 func newIntegrityHasher(integrity string) (hash.Hash, func([]byte) error, error) {
 	integrity = strings.TrimSpace(integrity)
 	if integrity == "" {
+		fmt.Fprintln(os.Stderr, "[unity-mgr] warning: empty integrity hash; skipping checksum verification")
 		return nil, func([]byte) error { return nil }, nil
 	}
 	checkB64 := func(algo, wantB64 string) func([]byte) error {
@@ -271,8 +272,10 @@ func newIntegrityHasher(integrity string) (hash.Hash, func([]byte) error, error)
 	case strings.HasPrefix(integrity, "sha512-"):
 		return sha512.New(), checkB64("sha512", strings.TrimPrefix(integrity, "sha512-")), nil
 	case strings.HasPrefix(integrity, "sha1-"):
+		fmt.Fprintln(os.Stderr, "[unity-mgr] warning: verifying download with weak sha1 integrity hash")
 		return sha1.New(), checkB64("sha1", strings.TrimPrefix(integrity, "sha1-")), nil
 	case strings.HasPrefix(integrity, "md5-"):
+		fmt.Fprintln(os.Stderr, "[unity-mgr] warning: verifying download with weak md5 integrity hash")
 		return md5.New(), checkB64("md5", strings.TrimPrefix(integrity, "md5-")), nil
 	case len(integrity) == 64:
 		return sha256.New(), func(sum []byte) error {
@@ -287,12 +290,47 @@ func newIntegrityHasher(integrity string) (hash.Hash, func([]byte) error, error)
 	}
 }
 
-func downloadToFile(rawURL, destPath, integrity string) error {
+func validateUnityDownloadURL(rawURL string) error {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return fmt.Errorf("invalid download URL %q: %w", rawURL, err)
+	}
+	if u.Scheme != "https" {
+		return fmt.Errorf("download URL must use https: %q", rawURL)
+	}
+	host := strings.ToLower(u.Hostname())
+	allowedSuffixes := []string{".unity3d.com", ".unity.com", ".googleapis.com"}
+	allowedExact := map[string]bool{
+		"download.unity3d.com":   true,
+		"beta.unity3d.com":       true,
+		"storage.googleapis.com": true,
+	}
+	if allowedExact[host] {
+		return nil
+	}
+	for _, suf := range allowedSuffixes {
+		if strings.HasSuffix(host, suf) {
+			return nil
+		}
+	}
+	return fmt.Errorf("disallowed download host %q", host)
+}
+
+func downloadToFileOnce(rawURL, destPath, integrity string) error {
 	h, verifyFn, err := newIntegrityHasher(integrity)
 	if err != nil {
 		return err
 	}
-	resp, err := unityHTTPClient.Get(rawURL)
+	client := &http.Client{
+		Timeout: unityHTTPClient.Timeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return fmt.Errorf("too many redirects")
+			}
+			return validateUnityDownloadURL(req.URL.String())
+		},
+	}
+	resp, err := client.Get(rawURL)
 	if err != nil {
 		return err
 	}
@@ -322,8 +360,29 @@ func downloadToFile(rawURL, destPath, integrity string) error {
 	return nil
 }
 
+func downloadToFile(rawURL, destPath, integrity string) error {
+	if err := validateUnityDownloadURL(rawURL); err != nil {
+		return err
+	}
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			time.Sleep(time.Duration(attempt) * 2 * time.Second)
+		}
+		if err := downloadToFileOnce(rawURL, destPath, integrity); err == nil {
+			return nil
+		} else {
+			lastErr = err
+			_ = os.Remove(destPath)
+		}
+	}
+	return lastErr
+}
+
 func tarHasEditorPrefix(archivePath string) bool {
-	cmd := exec.Command("tar", "-tf", archivePath)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "tar", "-tf", archivePath)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return false
@@ -340,6 +399,7 @@ func tarHasEditorPrefix(archivePath string) bool {
 			break
 		}
 	}
+	cancel()
 	_ = stdout.Close()
 	_ = cmd.Wait()
 	return found
