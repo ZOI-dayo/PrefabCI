@@ -70,9 +70,15 @@
       ansible.posix.synchronize:
         src: "files/unity-ci-ctl/"
         dest: "{{ ctl_src_dir }}/"
+        archive: false
+        recursive: true
+        links: true
+        times: false
+        perms: false
+        owner: false
+        group: false
         delete: true
         checksum: true
-        recursive: true
       register: ctl_src_sync
 
     - name: Build unity-ci-ctl static binary when sources changed or binary missing
