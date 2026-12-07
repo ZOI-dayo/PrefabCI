@@ -12,9 +12,15 @@ Environment=CI_API_URL={{ ci_api_url }}
 Environment=CI_PAT_FILE={{ ci_pat_file }}
 Environment=UNITY_DEPLOY_ROOT={{ deploy_root }}
 Environment=CI_LOG_DIR={{ log_root }}
+Environment=GOMEMLIMIT=340MiB
 ExecStart={{ ctl_bin_path }} serve
 Restart=always
 RestartSec=3
+Nice=-5
+OOMScoreAdjust=-200
+LimitNOFILE=65536
+MemoryHigh=384M
+MemoryMax=512M
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict

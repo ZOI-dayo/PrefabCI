@@ -28,7 +28,7 @@ cache:
   dir: {{ runner_cache_dir }}
 
 container:
-  options: --shm-size={{ runner_shm_size }}
+  options: --init --shm-size={{ runner_shm_size }}
   volumes:
     - {{ deploy_root }}:{{ deploy_root }}
     - {{ cache_root }}:{{ cache_root }}
