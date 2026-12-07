@@ -1423,7 +1423,7 @@ func writeEmbeddedDist(deployRoot string) error {
 	})
 }
 
-func cmdServe() error {
+func cmdServe(_ context.Context) error {
 	var err error
 	if srvCfg.Port, err = requireEnv("CI_STATUS_PORT"); err != nil {
 		return err

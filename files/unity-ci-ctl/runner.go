@@ -3,11 +3,13 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -31,7 +33,23 @@ func validatePositiveInt(s, name string) (string, error) {
 	return s, nil
 }
 
-var branchSlugUnsafeRe = regexp.MustCompile(`[^a-zA-Z0-9._-]+`)
+var (
+	branchSlugUnsafeRe = regexp.MustCompile(`[^a-zA-Z0-9._-]+`)
+	safeFileNameRe     = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+	desktopTargetMap   = map[string]string{
+		"win64":   "Win64",
+		"macos":   "OSX",
+		"linux64": "Linux64",
+	}
+)
+
+func sanitizeFileName(raw, label string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" || strings.Contains(s, "..") || strings.ContainsAny(s, "/\\") || !safeFileNameRe.MatchString(s) {
+		return "", fmt.Errorf("invalid %s=%q", label, raw)
+	}
+	return s, nil
+}
 
 func sanitizeBranchSlug(refName string) (string, error) {
 	s := strings.TrimSpace(refName)
@@ -148,7 +166,7 @@ func ensureCIBuildCS(workspace string) (func(), error) {
 	return func() { _ = os.Remove(target) }, nil
 }
 
-func runUnityAndStream(unityBin string, unityArgs []string, unityLog, destLog string) error {
+func runUnityAndStream(ctx context.Context, unityBin string, unityArgs []string, unityLog, destLog string) error {
 	_ = os.MkdirAll(filepath.Dir(destLog), 0o775)
 	_ = os.WriteFile(unityLog, nil, 0o644)
 
@@ -198,9 +216,17 @@ func runUnityAndStream(unityBin string, unityArgs []string, unityLog, destLog st
 		}
 	}()
 
-	cmd := exec.Command(unityBin, unityArgs...)
+	cmd := exec.CommandContext(ctx, unityBin, unityArgs...)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process != nil && cmd.Process.Pid > 0 {
+			return syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
+		}
+		return nil
+	}
+	cmd.WaitDelay = 5 * time.Second
 	runErr := cmd.Run()
 	close(stopCh)
 	<-doneCh
@@ -242,7 +268,7 @@ func copyDir(src, dst string) error {
 	return exec.Command("cp", "-a", src, dst).Run()
 }
 
-func cmdLFSPull() error {
+func cmdLFSPull(ctx context.Context) error {
 	if err := requireEnvs("GITHUB_REPOSITORY", "GITHUB_RUN_NUMBER", "GITHUB_WORKSPACE", "LOG_ROOT", "CACHE_ROOT"); err != nil {
 		return err
 	}
@@ -267,12 +293,12 @@ func cmdLFSPull() error {
 		return err
 	}
 
-	cfg := exec.Command("git", "-C", ws, "config", "lfs.storage", lfsCache)
+	cfg := exec.CommandContext(ctx, "git", "-C", ws, "config", "lfs.storage", lfsCache)
 	if out, err := cfg.CombinedOutput(); err != nil {
 		return fmt.Errorf("git config lfs.storage: %v: %s", err, out)
 	}
 
-	pull := exec.Command("git", "-C", ws, "lfs", "pull")
+	pull := exec.CommandContext(ctx, "git", "-C", ws, "lfs", "pull")
 	out, err := pull.CombinedOutput()
 	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
 		if line != "" {
@@ -302,7 +328,7 @@ func cmdInstallLicense() error {
 	return os.WriteFile(filepath.Join(licDir, "UnityEntitlementLicense.xml"), decoded, 0o600)
 }
 
-func cmdBuildWebGL() error {
+func cmdBuildWebGL(ctx context.Context) error {
 	if err := requireEnvs("GITHUB_REPOSITORY", "GITHUB_RUN_NUMBER", "GITHUB_WORKSPACE", "GITHUB_EVENT_NAME", "GITHUB_SHA", "GITHUB_REF_NAME", "DEPLOY_ROOT", "LOG_ROOT", "CACHE_ROOT", "UNITY_VERSIONS_DIR"); err != nil {
 		return err
 	}
@@ -370,7 +396,7 @@ func cmdBuildWebGL() error {
 		"-ciOutput", outDir,
 		"-logFile", unityLog,
 	}
-	if err := runUnityAndStream(unityBin, args, unityLog, webglLog); err != nil {
+	if err := runUnityAndStream(ctx, unityBin, args, unityLog, webglLog); err != nil {
 		return err
 	}
 
@@ -470,7 +496,16 @@ func cmdBuildWebGL() error {
 	return os.Rename(tmpDir, targetDir)
 }
 
-func cmdBuildDesktop(platform, target, outName, label string) error {
+func cmdBuildDesktop(ctx context.Context, platform, target, outName, label string) error {
+	platform = strings.ToLower(strings.TrimSpace(platform))
+	expectedTarget, ok := desktopTargetMap[platform]
+	if !ok {
+		return fmt.Errorf("unsupported desktop platform: %q", platform)
+	}
+	target = strings.TrimSpace(target)
+	if target != expectedTarget {
+		return fmt.Errorf("invalid target %q for platform %q (expected %q)", target, platform, expectedTarget)
+	}
 	if err := requireEnvs("GITHUB_REPOSITORY", "GITHUB_RUN_NUMBER", "GITHUB_WORKSPACE", "GITHUB_SHA", "GITHUB_REF_NAME", "DEPLOY_ROOT", "LOG_ROOT", "CACHE_ROOT", "UNITY_VERSIONS_DIR"); err != nil {
 		return err
 	}
@@ -497,12 +532,20 @@ func cmdBuildDesktop(platform, target, outName, label string) error {
 	deployRoot := os.Getenv("DEPLOY_ROOT")
 	logRoot := os.Getenv("LOG_ROOT")
 	cacheRoot := os.Getenv("CACHE_ROOT")
-	appName := os.Getenv("APP_NAME")
+	appName := strings.TrimSpace(os.Getenv("APP_NAME"))
 	if appName == "" {
 		appName = repoShortName(repo)
 	}
+	appName, err = sanitizeFileName(appName, "APP_NAME")
+	if err != nil {
+		return err
+	}
 
 	outName = strings.ReplaceAll(outName, "{APP}", appName)
+	outName, err = sanitizeFileName(outName, "out_name")
+	if err != nil {
+		return err
+	}
 	platLog := filepath.Join(logRoot, repo, "run-"+runNum, platform+".log")
 	unityLog := filepath.Join(ws, "unity-build-"+platform+".log")
 
@@ -544,7 +587,7 @@ func cmdBuildDesktop(platform, target, outName, label string) error {
 		"-ciOutput", filepath.Join(outDir, outName),
 		"-logFile", unityLog,
 	}
-	if err := runUnityAndStream(unityBin, args, unityLog, platLog); err != nil {
+	if err := runUnityAndStream(ctx, unityBin, args, unityLog, platLog); err != nil {
 		return err
 	}
 
@@ -683,14 +726,23 @@ func setProviderHeaders(req *http.Request, provider, token string) {
 	}
 }
 
-func parseNextLink(linkHeader string) string {
+func parseNextLink(linkHeader, baseAPIURL string) string {
+	baseU, err := url.Parse(baseAPIURL)
+	if err != nil || baseU.Scheme == "" || baseU.Host == "" {
+		return ""
+	}
 	for _, part := range strings.Split(linkHeader, ",") {
 		part = strings.TrimSpace(part)
 		if strings.Contains(part, `rel="next"`) {
 			s := strings.Index(part, "<")
 			e := strings.Index(part, ">")
 			if s >= 0 && e > s {
-				return part[s+1 : e]
+				raw := part[s+1 : e]
+				u, err := url.Parse(raw)
+				if err != nil || u.Scheme != baseU.Scheme || u.Host != baseU.Host {
+					continue
+				}
+				return raw
 			}
 		}
 	}
@@ -766,7 +818,7 @@ func cmdPRComment() error {
 		if existingID > 0 {
 			break
 		}
-		nextURL = parseNextLink(resp.Header.Get("Link"))
+		nextURL = parseNextLink(resp.Header.Get("Link"), apiURL)
 	}
 
 	payload, _ := json.Marshal(map[string]string{"body": body})
