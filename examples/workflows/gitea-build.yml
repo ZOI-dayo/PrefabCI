@@ -4,10 +4,17 @@ on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, closed]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.action != 'closed' }}
 
 jobs:
   build:
+    if: github.event.action != 'closed'
     runs-on: unity
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
         with:
@@ -34,3 +41,12 @@ jobs:
         run: unity-ci-ctl build-desktop macos OSX "{APP}.app" macOS
       - if: github.event_name == 'push'
         run: unity-ci-ctl build-desktop linux64 Linux64 "{APP}.x86_64" Linux
+
+  cleanup:
+    if: github.event_name == 'pull_request' && github.event.action == 'closed'
+    runs-on: unity
+    timeout-minutes: 10
+    steps:
+      - run: unity-ci-ctl cleanup-pr
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}

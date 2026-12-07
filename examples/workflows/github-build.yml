@@ -4,6 +4,11 @@ on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, closed]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.action != 'closed' }}
 
 permissions:
   contents: read
@@ -11,7 +16,9 @@ permissions:
 
 jobs:
   build:
+    if: github.event.action != 'closed'
     runs-on: [self-hosted, unity]
+    timeout-minutes: 120
     container:
       image: unity-ci/runner-base:latest
       options: >-
@@ -46,3 +53,19 @@ jobs:
         run: unity-ci-ctl build-desktop macos OSX "{APP}.app" macOS
       - if: github.event_name == 'push'
         run: unity-ci-ctl build-desktop linux64 Linux64 "{APP}.x86_64" Linux
+
+  cleanup:
+    if: github.event_name == 'pull_request' && github.event.action == 'closed'
+    runs-on: [self-hosted, unity]
+    timeout-minutes: 10
+    container:
+      image: unity-ci/runner-base:latest
+      options: >-
+        --init
+        --env-file /opt/actions-runner/.env
+        -v /var/www/unity-builds:/var/www/unity-builds
+        -v /usr/local/bin/unity-ci-ctl:/usr/local/bin/unity-ci-ctl:ro
+    steps:
+      - run: unity-ci-ctl cleanup-pr
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
