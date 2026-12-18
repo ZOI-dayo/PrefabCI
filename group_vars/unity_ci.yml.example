@@ -11,6 +11,11 @@ unity_runner_image: "unity-ci/runner-base:latest"
 unity_versions_dir: "{{ cache_root }}/versions"
 unity_max_versions: 3
 
+# Retention caps for published output. Only PR-numbered refs are pruned;
+# main, tags and branch slugs are never touched.
+ci_keep_download_refs: 3
+ci_keep_pr_previews: 5
+
 deploy_root: "/var/www/unity-builds"
 cache_root: "/var/cache/unity-ci"
 log_root: "/var/cache/unity-ci/logs"

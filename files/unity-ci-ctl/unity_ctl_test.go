@@ -294,3 +294,89 @@ func TestGetLogsPayloadRingBufferFilter(t *testing.T) {
 		t.Errorf("unexpected ring slice: len=%d firstID=%d lastID=%d", len(msgs), msgs[0].ID, msgs[len(msgs)-1].ID)
 	}
 }
+
+func TestPruneRefDirsDownloads(t *testing.T) {
+	tmp := t.TempDir()
+	for _, name := range []string{"23", "24", "25", "26", "main", "v1.0.0", "feat-login"} {
+		if err := os.MkdirAll(filepath.Join(tmp, name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	pruneRefDirs(tmp, 2, "", "")
+
+	for _, gone := range []string{"23", "24"} {
+		if _, err := os.Stat(filepath.Join(tmp, gone)); !os.IsNotExist(err) {
+			t.Errorf("expected numeric ref %s to be pruned", gone)
+		}
+	}
+	// Newest numeric refs survive, and so does every non-numeric ref: main,
+	// tags and branch slugs are release output, not PR churn.
+	for _, kept := range []string{"25", "26", "main", "v1.0.0", "feat-login"} {
+		if _, err := os.Stat(filepath.Join(tmp, kept)); err != nil {
+			t.Errorf("expected %s to remain: %v", kept, err)
+		}
+	}
+}
+
+func TestPruneRefDirsProtectsCurrentRef(t *testing.T) {
+	tmp := t.TempDir()
+	for _, name := range []string{"3", "40", "41", "42"} {
+		if err := os.MkdirAll(filepath.Join(tmp, name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Rebuilding an old PR must not delete the output it just published.
+	pruneRefDirs(tmp, 2, "", "3")
+
+	if _, err := os.Stat(filepath.Join(tmp, "3")); err != nil {
+		t.Errorf("expected protected ref 3 to remain: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(tmp, "40")); !os.IsNotExist(err) {
+		t.Errorf("expected 40 to be pruned")
+	}
+}
+
+func TestPruneRefDirsPRPrefix(t *testing.T) {
+	tmp := t.TempDir()
+	for _, name := range []string{"pr-7", "pr-8", "pr-9", "main", "artifacts"} {
+		if err := os.MkdirAll(filepath.Join(tmp, name), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	pruneRefDirs(tmp, 1, "pr-", "")
+
+	for _, gone := range []string{"pr-7", "pr-8"} {
+		if _, err := os.Stat(filepath.Join(tmp, gone)); !os.IsNotExist(err) {
+			t.Errorf("expected %s to be pruned", gone)
+		}
+	}
+	for _, kept := range []string{"pr-9", "main", "artifacts"} {
+		if _, err := os.Stat(filepath.Join(tmp, kept)); err != nil {
+			t.Errorf("expected %s to remain: %v", kept, err)
+		}
+	}
+}
+
+func TestEnvIntDefault(t *testing.T) {
+	const key = "CI_TEST_KEEP_REFS"
+
+	t.Setenv(key, "")
+	if n, err := envIntDefault(key, 3); err != nil || n != 3 {
+		t.Errorf("unset: got n=%d err=%v, want 3", n, err)
+	}
+
+	t.Setenv(key, "7")
+	if n, err := envIntDefault(key, 3); err != nil || n != 7 {
+		t.Errorf("override: got n=%d err=%v, want 7", n, err)
+	}
+
+	for _, bad := range []string{"0", "-2", "abc", "1.5"} {
+		t.Setenv(key, bad)
+		if _, err := envIntDefault(key, 3); err == nil {
+			t.Errorf("value %q: expected an error", bad)
+		}
+	}
+}

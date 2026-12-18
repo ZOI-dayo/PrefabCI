@@ -131,11 +131,18 @@ docker run --rm -it unityci/editor:ubuntu-<任意の version>-base-3 bash -c '
 1. レポジトリの Secret に `UNITY_LICENSE_XML` が登録されていることを確認します。
 2. `examples/workflows/`（`gitea-build.yml` または `github-build.yml`）を参考に、対象レポジトリの `.gitea/workflows/` または `.github/workflows/` へ配置します。
    - 出力ファイル名を変えたい場合はワークフロー環境変数 `APP_NAME` を指定できます（未指定時はリポジトリ名）。
-   - `pull_request` の `types: [closed]` で `unity-ci-ctl cleanup-pr` を実行すると、マージ/クローズ済み PR の WebGL プレビューを自動削除できます。
+   - `pull_request` の `types: [closed]` で `unity-ci-ctl cleanup-pr` を実行すると、マージ/クローズ済み PR の WebGL プレビュー（`pr-<N>/`）とデスクトップ ZIP（`downloads/<N>/`）を自動削除できます。
 3. Push または PR を作成すると、ビルド実行後にポータルへ自動的に表示されます。
 
 ### 7. 運用・トラブルシューティングメモ
 
+- **成果物の保持上限（ディスク枯渇対策）**:
+  - PR 番号のディレクトリだけが間引き対象です。`main`・タグ・ブランチ名のディレクトリは削除されません。
+  - `CI_KEEP_DOWNLOAD_REFS`（既定 `3`）: `downloads/<PR番号>/` に残す PR の数。1 PR あたり約 1 GB のため、ここが主な増加要因です。
+  - `CI_KEEP_PR_PREVIEWS`（既定 `5`）: WebGL プレビュー `pr-<N>/` に残す PR の数。
+  - いずれも `group_vars/unity_ci.yml` の `ci_keep_download_refs` / `ci_keep_pr_previews` で変更し、Playbook 再実行で Runner へ反映されます。直近ビルドした PR は上限を超えていても保護されます。
+  - 注意: PR ビルドは `GITHUB_REF_NAME` が PR 番号になる仕様のため、数字のみのブランチ名・タグ名は PR とみなされて間引き対象になります。
+  - 既に溜まっている分は次回ビルド時に間引きされます。即時削除したい場合は対象ディレクトリを手動で削除してください。
 - **サービスログの確認**:
   - ポータル API / WebSocket サーバー: `sudo journalctl -u unity-ci-status -f`
   - Gitea Runner: `sudo journalctl -u gitea-runner -f`

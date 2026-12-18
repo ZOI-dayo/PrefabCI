@@ -46,6 +46,14 @@ var (
 	}
 )
 
+// Retention caps for published build output. Both can be overridden per
+// environment; the defaults keep a repo's publish root bounded without
+// needing every workflow to set them.
+const (
+	defaultKeepDownloadRefs = 3
+	defaultKeepPRPreviews   = 5
+)
+
 func sanitizeFileName(raw, label string) (string, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" || strings.Contains(s, "..") || strings.ContainsAny(s, "/\\") || !safeFileNameRe.MatchString(s) {
@@ -649,6 +657,11 @@ func cmdBuildWebGL(ctx context.Context) error {
 	if hadOld {
 		_ = os.RemoveAll(oldDir)
 	}
+	keepPreviews, err := envIntDefault("CI_KEEP_PR_PREVIEWS", defaultKeepPRPreviews)
+	if err != nil {
+		return err
+	}
+	pruneRefDirs(repoDeploy, keepPreviews, "pr-", subdir)
 	return nil
 }
 
@@ -793,6 +806,11 @@ func cmdBuildDesktop(ctx context.Context, platform, target, outName, label strin
 
 	pruneOldDirs(filepath.Join(repoDeploy, "artifacts"), 5)
 	pruneOldDirs(filepath.Join(logRoot, repo), 25)
+	keepDownloads, err := envIntDefault("CI_KEEP_DOWNLOAD_REFS", defaultKeepDownloadRefs)
+	if err != nil {
+		return err
+	}
+	pruneRefDirs(filepath.Join(repoDeploy, "downloads"), keepDownloads, "", refSlug)
 	return nil
 }
 
@@ -881,6 +899,64 @@ func pruneOldDirs(parent string, keep int) {
 			n, _ := strconv.Atoi(strings.TrimPrefix(e.Name(), "run-"))
 			dirs = append(dirs, runDir{name: e.Name(), num: n})
 		}
+	}
+	sort.Slice(dirs, func(i, j int) bool { return dirs[i].num > dirs[j].num })
+	for i := keep; i < len(dirs); i++ {
+		_ = os.RemoveAll(filepath.Join(parent, dirs[i].name))
+	}
+}
+
+// envIntDefault reads an optional positive-integer setting, returning def when
+// the variable is unset. A present but invalid value is an error rather than a
+// silent fallback, so a typo cannot quietly disable retention.
+func envIntDefault(key string, def int) (int, error) {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return def, nil
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 1 {
+		return 0, fmt.Errorf("invalid %s=%q (must be integer >= 1)", key, raw)
+	}
+	return n, nil
+}
+
+// pruneRefDirs deletes the oldest numeric ref directories under parent,
+// keeping the newest keep. Only names of the form prefix+<positive integer>
+// are candidates, so non-numeric refs such as main, tags and branch slugs are
+// never touched and release downloads survive.
+//
+// prefix is "" for downloads/<pr-number> and "pr-" for pr-<number> previews.
+// protect names the directory just published, so rebuilding an older PR cannot
+// delete the preview it is about to serve.
+//
+// Convention: a pull_request build uses the PR number as GITHUB_REF_NAME, so a
+// purely numeric directory name means "PR ref". A branch or tag named only with
+// digits would be treated the same way.
+func pruneRefDirs(parent string, keep int, prefix, protect string) {
+	if keep < 1 {
+		return
+	}
+	entries, err := os.ReadDir(parent)
+	if err != nil {
+		return
+	}
+	type refDir struct {
+		name string
+		num  int
+	}
+	var dirs []refDir
+	for _, e := range entries {
+		name := e.Name()
+		if !e.IsDir() || name == protect || !strings.HasPrefix(name, prefix) {
+			continue
+		}
+		rest := strings.TrimPrefix(name, prefix)
+		n, err := strconv.Atoi(rest)
+		if err != nil || n <= 0 || strconv.Itoa(n) != rest {
+			continue
+		}
+		dirs = append(dirs, refDir{name: name, num: n})
 	}
 	sort.Slice(dirs, func(i, j int) bool { return dirs[i].num > dirs[j].num })
 	for i := keep; i < len(dirs); i++ {
@@ -1033,12 +1109,19 @@ func cmdCleanupPR() error {
 		return err
 	}
 	deployRoot := os.Getenv("DEPLOY_ROOT")
-	d := filepath.Join(deployRoot, "repos", repo, "pr-"+prNum)
-	if _, err := os.Stat(d); err == nil {
-		if err := os.RemoveAll(d); err != nil {
-			return fmt.Errorf("remove %s: %w", d, err)
+	repoDeploy := filepath.Join(deployRoot, "repos", repo)
+	// A closed PR owns both its WebGL preview and the desktop zips published
+	// under its PR number; leaving the zips behind was the unbounded growth.
+	for _, d := range []string{
+		filepath.Join(repoDeploy, "pr-"+prNum),
+		filepath.Join(repoDeploy, "downloads", prNum),
+	} {
+		if _, err := os.Stat(d); err == nil {
+			if err := os.RemoveAll(d); err != nil {
+				return fmt.Errorf("remove %s: %w", d, err)
+			}
+			fmt.Println("Removed", d)
 		}
-		fmt.Println("Removed", d)
 	}
 	return nil
 }

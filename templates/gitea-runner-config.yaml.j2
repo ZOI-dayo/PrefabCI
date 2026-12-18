@@ -17,6 +17,8 @@ runner:
     LOG_ROOT: "{{ log_root }}"
     UNITY_VERSIONS_DIR: "{{ unity_versions_dir }}"
     UNITY_MAX_VERSIONS: "{{ unity_max_versions }}"
+    CI_KEEP_DOWNLOAD_REFS: "{{ ci_keep_download_refs }}"
+    CI_KEEP_PR_PREVIEWS: "{{ ci_keep_pr_previews }}"
     PORTAL_URL: "https://{{ ci_domain }}"
 
   labels:
