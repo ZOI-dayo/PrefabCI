@@ -138,7 +138,7 @@ docker run --rm -it unityci/editor:ubuntu-<任意の version>-base-3 bash -c '
 
 - **成果物の保持上限（ディスク枯渇対策）**:
   - PR 番号のディレクトリだけが間引き対象です。`main`・タグ・ブランチ名のディレクトリは削除されません。
-  - `CI_KEEP_DOWNLOAD_REFS`（既定 `3`）: `downloads/<PR番号>/` に残す PR の数。1 PR あたり約 1 GB のため、ここが主な増加要因です。
+  - `CI_KEEP_DOWNLOAD_REFS`（既定 `10`）: `downloads/<PR番号>/` に残す PR の数。1 PR あたり約 1 GB のため、ここが主な増加要因です。
   - `CI_KEEP_PR_PREVIEWS`（既定 `5`）: WebGL プレビュー `pr-<N>/` に残す PR の数。
   - いずれも `group_vars/unity_ci.yml` の `ci_keep_download_refs` / `ci_keep_pr_previews` で変更し、Playbook 再実行で Runner へ反映されます。直近ビルドした PR は上限を超えていても保護されます。
   - 注意: PR ビルドは `GITHUB_REF_NAME` が PR 番号になる仕様のため、数字のみのブランチ名・タグ名は PR とみなされて間引き対象になります。

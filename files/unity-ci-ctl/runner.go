@@ -50,7 +50,7 @@ var (
 // environment; the defaults keep a repo's publish root bounded without
 // needing every workflow to set them.
 const (
-	defaultKeepDownloadRefs = 3
+	defaultKeepDownloadRefs = 10
 	defaultKeepPRPreviews   = 5
 )
 
