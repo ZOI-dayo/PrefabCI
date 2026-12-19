@@ -23,7 +23,7 @@ ctl_src_dir: "/opt/unity-ci-ctl"
 ctl_bin_path: "/usr/local/bin/unity-ci-ctl"
 unity_base_dir: "/opt/unity-runner-base"
 
-runner_capacity: 1
+runner_capacity: 2
 runner_shm_size: "2g"
 runner_config_path: "/etc/gitea-runner/config.yaml"
 runner_file_path: "/var/lib/gitea-runner/.runner"
