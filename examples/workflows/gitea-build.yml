@@ -35,12 +35,29 @@ jobs:
           CI_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           COMMIT_SHA: ${{ github.sha }}
+      # Rotate the desktop platform order per run so that concurrent runs build
+      # different platforms and therefore use different per-platform Library
+      # caches instead of colliding on the same one (and the same .library.lock).
       - if: github.event_name == 'push'
-        run: unity-ci-ctl build-desktop win64 Win64 "{APP}.exe" Windows
-      - if: github.event_name == 'push'
-        run: unity-ci-ctl build-desktop macos OSX "{APP}.app" macOS
-      - if: github.event_name == 'push'
-        run: unity-ci-ctl build-desktop linux64 Linux64 "{APP}.x86_64" Linux
+        name: Build desktop platforms (order rotated by run number)
+        run: |
+          set -e
+          build_platform() {
+            case "$1" in
+              win64)   unity-ci-ctl build-desktop win64 Win64 '{APP}.exe' Windows ;;
+              macos)   unity-ci-ctl build-desktop macos OSX '{APP}.app' macOS ;;
+              linux64) unity-ci-ctl build-desktop linux64 Linux64 '{APP}.x86_64' Linux ;;
+              *) echo "unknown platform: $1"; exit 1 ;;
+            esac
+          }
+          all=(win64 macos linux64)
+          offset=$(( GITHUB_RUN_NUMBER % 3 ))
+          echo "run ${GITHUB_RUN_NUMBER}: platform order rotation offset=${offset}"
+          for i in 0 1 2; do
+            p=${all[$(( (i + offset) % 3 ))]}
+            echo "=== building ${p} (rotation offset ${offset}) ==="
+            build_platform "${p}"
+          done
 
   cleanup:
     if: github.event_name == 'pull_request' && github.event.action == 'closed'
